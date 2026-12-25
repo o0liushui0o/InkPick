@@ -3,8 +3,11 @@
 # 使用（直接拉取已发布镜像）：
 #   cp .env.example .env      # 修改 INKPICK_DB_PASSWORD 等
 #   mkdir -p albums           # 把相册放到 ./albums/xxx，或在下面额外挂载
-#   docker compose up -d
+#   docker compose up -d      # 默认 pull_policy=always，会检查/拉取最新 latest 镜像
 #   open http://localhost:8765
+#
+# 手动更新镜像：
+#   docker compose pull inkpick && docker compose up -d
 #
 # 从源码本地构建（修改代码后）：
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
@@ -44,6 +47,8 @@ services:
     # 默认直接拉取 GitHub Container Registry 上已发布的镜像（由 GitHub Actions 自动构建）。
     # 如需从本地源码构建：docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
     image: ${INKPICK_IMAGE:-ghcr.io/o0liushui0o/inkpick:latest}
+    # 每次 docker compose up -d 都会检查并拉取最新镜像；离线/本地构建可在 .env 设为 never
+    pull_policy: ${INKPICK_PULL_POLICY:-always}
     container_name: inkpick
     restart: unless-stopped
     depends_on:

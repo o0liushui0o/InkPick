@@ -320,7 +320,7 @@ def api_settings_get():
 
 @app.get("/api/defaults")
 def api_defaults():
-    return jsonify(settings=defaults.DEFAULT_SETTINGS, presets=defaults.PROVIDERS)
+    return jsonify(settings=defaults.DEFAULT_SETTINGS, providers=defaults.PROVIDERS)
 
 
 @app.put("/api/settings/<section>")
@@ -364,9 +364,15 @@ def api_channels_list():
     return jsonify(channels=[db.channel_public(r) for r in rows])
 
 
+@app.get("/api/providers")
+def api_providers():
+    return jsonify(providers=defaults.PROVIDERS)
+
+
 @app.get("/api/presets")
 def api_presets():
-    return jsonify(presets=defaults.PROVIDERS)
+    # 兼容旧前端/脚本
+    return jsonify(providers=defaults.PROVIDERS)
 
 
 def _channel_payload(body: dict, existing: dict | None = None) -> dict:
@@ -398,6 +404,14 @@ def _channel_payload(body: dict, existing: dict | None = None) -> dict:
         if eh is not None and not isinstance(eh, dict):
             raise ValueError("extra_headers 必须是 JSON 对象")
         out["extra_headers"] = eh
+    if "extra_body" in body:
+        eb = body["extra_body"]
+        if isinstance(eb, str):
+            eb = eb.strip()
+            eb = json.loads(eb) if eb else None
+        if eb is not None and not isinstance(eb, dict):
+            raise ValueError("extra_body 必须是 JSON 对象")
+        out["extra_body"] = eb
     if "api_key" in body:
         val = body["api_key"]
         if val:
@@ -413,7 +427,7 @@ def _channel_payload(body: dict, existing: dict | None = None) -> dict:
         merged = {**existing, **out}
     else:
         merged = {
-            "name": out.get("name") or out.get("model_name") or "未命名渠道",
+            "name": out.get("name") or "",
             "provider": out.get("provider", ""),
             "base_url": out.get("base_url", ""),
             "api_key": out.get("api_key", ""),
@@ -424,12 +438,17 @@ def _channel_payload(body: dict, existing: dict | None = None) -> dict:
             "temperature_main": out.get("temperature_main", 0.2),
             "temperature_side": out.get("temperature_side", 0.7),
             "extra_headers": out.get("extra_headers"),
+            "extra_body": out.get("extra_body"),
             "note": out.get("note", ""),
         }
     if not str(merged.get("base_url") or "").strip():
         raise ValueError("base_url 不能为空")
     if not str(merged.get("model_name") or "").strip():
         raise ValueError("model_name 不能为空")
+    if not str(merged.get("name") or "").strip():
+        provider = str(merged.get("provider") or "").strip() or "模型"
+        model_name = str(merged.get("model_name") or "").strip()
+        merged["name"] = f"{provider} · {model_name}" if model_name else provider
     return merged
 
 
@@ -438,8 +457,6 @@ def api_channels_create():
     try:
         body = _body()
         data = _channel_payload(body)
-        if not data.get("name"):
-            data["name"] = data.get("model_name", "未命名渠道")
         if "priority" not in body:
             with db.conn() as c:
                 cur = c.cursor()
@@ -449,8 +466,8 @@ def api_channels_create():
             cur = c.cursor(cursor_factory=RealDictCursor)
             cur.execute(
                 "INSERT INTO channels(name, provider, base_url, api_key, model_name, priority, enabled, "
-                "timeout_sec, temperature_main, temperature_side, extra_headers, note) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                "timeout_sec, temperature_main, temperature_side, extra_headers, extra_body, note) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
                 (
                     data.get("name"),
                     data.get("provider"),
@@ -463,6 +480,7 @@ def api_channels_create():
                     float(data.get("temperature_main", 0.2)),
                     float(data.get("temperature_side", 0.7)),
                     Json(data.get("extra_headers")) if data.get("extra_headers") is not None else None,
+                    Json(data.get("extra_body")) if data.get("extra_body") is not None else None,
                     data.get("note"),
                 ),
             )
@@ -484,13 +502,13 @@ def api_channels_update(cid: int):
             data = _channel_payload(_body(), dict(existing))
             fields = [
                 "name", "provider", "base_url", "api_key", "model_name", "priority", "enabled",
-                "timeout_sec", "temperature_main", "temperature_side", "extra_headers", "note",
+                "timeout_sec", "temperature_main", "temperature_side", "extra_headers", "extra_body", "note",
             ]
             sets = ", ".join(f"{f} = %s" for f in fields)
             vals = []
             for f in fields:
                 v = data.get(f)
-                if f == "extra_headers" and v is not None:
+                if f in ("extra_headers", "extra_body") and v is not None:
                     v = Json(v)
                 vals.append(v)
             vals.append(cid)

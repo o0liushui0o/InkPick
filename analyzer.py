@@ -19,6 +19,7 @@ import pillow_heif
 
 import config
 import db
+import defaults
 
 pillow_heif.register_heif_opener()
 
@@ -189,6 +190,12 @@ def _post_chat(ch: dict, system: str, user_text: str, image_b64: str, temperatur
         "temperature": float(temperature),
         "stream": False,
     }
+    # InkPick 不使用思考模式：按服务商自动附带关闭思考的请求字段。
+    body.update(defaults.thinking_off_body(ch.get("provider") or "", ch.get("base_url") or "", ch.get("model_name") or ""))
+    # 高级：自定义渠道/模型可通过 extra_body 补充或覆盖请求体字段。
+    extra_body = ch.get("extra_body")
+    if isinstance(extra_body, dict):
+        body.update(extra_body)
     if max_tokens:
         body["max_tokens"] = int(max_tokens)
     resp = requests.post(url, headers=_headers(ch), json=body, timeout=timeout)

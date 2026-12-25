@@ -15,7 +15,7 @@ const state = {
   defaults: null,
   albums: [],
   channels: [],
-  presets: [],
+  providers: [],
   pollTimer: null,
   modalTimer: null,
 };
@@ -678,34 +678,15 @@ actions['album-delete'] = async (el) => {
 async function renderChannels() {
   contentEl().innerHTML = '<div class="loading">加载模型渠道…</div>';
   try {
-    const [cd, pd] = await Promise.all([api('/api/channels'), api('/api/presets')]);
+    const [cd, pd] = await Promise.all([api('/api/channels'), api('/api/providers')]);
     state.channels = cd.channels;
-    state.presets = pd.presets;
+    state.providers = pd.providers || [];
     const channels = cd.channels;
     contentEl().innerHTML = `
       <div class="card">
-        <div class="card-head"><h3>已配置模型渠道</h3><div class="form-row"><button class="btn small" data-action="channels-reload">刷新</button><button class="btn small primary" data-action="channel-add-custom">添加自定义渠道</button></div></div>
-        ${channels.length ? channels.map(channelRowHtml).join('') : '<div class="empty">还没有配置模型渠道。可以从下方“常用模型预置”一键添加，或添加自定义 OpenAI 兼容渠道。</div>'}
-        <div class="hint">多个启用渠道按“优先级”从小到大排列，调用失败时自动切换并冷却（冷却秒数见分析参数）。<br>API 地址支持填写到 <code>/v1</code> 或完整 <code>/v1/chat/completions</code>，程序会自动补全。</div>
-      </div>
-      <div class="card">
-        <div class="card-head"><h3>常用模型预置</h3></div>
-        ${state.presets.map((group, gi) => `
-          <div class="preset-group">
-            <div class="preset-head">
-              <span class="preset-title">${esc(group.provider)}</span>
-              <span class="muted small mono">${esc(group.base_url)}</span>
-            </div>
-            <div class="preset-grid">
-              ${group.models.map((m, mi) => `
-                <div class="preset-chip">
-                  <span class="chip-model"><b>${esc(m.label || m.model)}</b> · <span class="mono">${esc(m.model)}</span></span>
-                  <span class="chip-note">${esc(m.note || '')}</span>
-                  <button class="btn small primary" data-action="channel-add-preset" data-gi="${gi}" data-mi="${mi}">添加</button>
-                </div>`).join('')}
-            </div>
-          </div>`).join('')}
-        <div class="hint">各提供商需要对应的 API Key；本地 LM Studio / Ollama 使用 <code>host.docker.internal</code> 指向宿主机（compose 已配置 extra_hosts）。</div>
+        <div class="card-head"><h3>已配置模型渠道</h3><div class="form-row"><button class="btn small" data-action="channels-reload">刷新</button><button class="btn small primary" data-action="channel-add-custom">添加模型渠道</button></div></div>
+        ${channels.length ? channels.map(channelRowHtml).join('') : '<div class="empty">还没有配置模型渠道。点击右上角“添加模型渠道”，选择服务商并填写 API Key 即可。</div>'}
+        <div class="hint">多个启用渠道按“优先级”从小到大排列，调用失败时自动切换并冷却（冷却秒数见分析参数）。<br>本应用不需要思考模式：内置服务商会自动附带关闭思考的参数；选择“自定义”时可在高级设置里填写<b>额外请求体参数</b>来关闭对应模型的思考。</div>
       </div>`;
   } catch (e) {
     contentEl().innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
@@ -733,6 +714,15 @@ function findChannel(id) {
   return (state.channels || []).find((c) => Number(c.id) === Number(id));
 }
 
+function findProviderForChannel(ch) {
+  const list = state.providers || [];
+  if (!ch) return { key: list[0] ? list[0].key : 'custom', custom: false };
+  const norm = (s) => String(s || '').trim().toLowerCase();
+  const match = list.find((p) => norm(p.provider) === norm(ch.provider) || norm(p.key) === norm(ch.provider));
+  if (match) return { key: match.key, custom: false };
+  return { key: 'custom', custom: true };
+}
+
 actions['channels-reload'] = () => renderChannels();
 
 actions['channel-toggle'] = async (el) => {
@@ -753,27 +743,6 @@ actions['channel-delete'] = async (el) => {
   } catch (e) { toast(e.message, 'err'); }
 };
 
-actions['channel-add-preset'] = async (el) => {
-  const group = state.presets[Number(el.dataset.gi)];
-  const model = group && group.models[Number(el.dataset.mi)];
-  if (!group || !model) return;
-  try {
-    await api('/api/channels', {
-      method: 'POST',
-      body: {
-        name: `${group.provider.split(' · ')[0]} · ${model.label || model.model}`,
-        provider: group.provider,
-        base_url: group.base_url,
-        model_name: model.model,
-        enabled: false,
-        note: model.note || '',
-      },
-    });
-    toast('已添加预置渠道，请填写 API Key 后启用');
-    renderChannels();
-  } catch (e) { toast(e.message, 'err'); }
-};
-
 actions['channel-edit'] = (el) => {
   const ch = findChannel(el.dataset.id);
   if (!ch) return;
@@ -784,44 +753,96 @@ actions['channel-add-custom'] = () => openChannelModal(null);
 
 function openChannelModal(ch) {
   const isEdit = !!ch;
-  const extra = ch && ch.extra_headers ? JSON.stringify(ch.extra_headers, null, 2) : '';
+  const providers = state.providers || [];
+  const matched = findProviderForChannel(ch);
+  const selectedKey = matched.key;
+  const initialProviderName = matched.custom ? (isEdit ? (ch.provider || '') : '') : '';
+  const initialBase = isEdit ? (ch.base_url || '') : (providers[0] ? providers[0].base_url : '');
+  const initialModel = isEdit ? (ch.model_name || '') : (providers[0] ? providers[0].default_model : '');
+  const extraHeaders = ch && ch.extra_headers ? JSON.stringify(ch.extra_headers, null, 2) : '';
+  const extraBody = ch && ch.extra_body ? JSON.stringify(ch.extra_body, null, 2) : '';
+  const providerOptions = providers.map((p) => `<option value="${esc(p.key)}" ${p.key === selectedKey ? 'selected' : ''}>${esc(p.provider)}</option>`).join('')
+    + `<option value="custom" ${selectedKey === 'custom' ? 'selected' : ''}>自定义（自己填写服务商名称与地址）</option>`;
   const html = `<form id="channel-form" class="form-grid">
-    <label>显示名称<input name="name" value="${esc(isEdit ? ch.name : '')}" placeholder="例如：通义千问 VL" required></label>
-    <label>提供商 / 备注<input name="provider" value="${esc(isEdit ? (ch.provider || '') : '')}" placeholder="例如：阿里云百炼"></label>
-    <label>模型名称<input name="model_name" value="${esc(isEdit ? ch.model_name : '')}" placeholder="例如：qwen3-vl-plus" required></label>
-    <label>API 地址（base_url）<input name="base_url" value="${esc(isEdit ? ch.base_url : '')}" placeholder="https://.../v1/chat/completions" required></label>
+    <label>服务商<select name="provider_key">${providerOptions}</select></label>
+    <label id="provider-name-wrap">服务商名称<input name="provider_name" value="${esc(initialProviderName)}" placeholder="例如：我的中转站"></label>
+    <label class="wide">API 地址（选择服务商后自动填入，可修改）<input name="base_url" value="${esc(initialBase)}" placeholder="https://.../v1/chat/completions" required></label>
+    <label>模型（默认模型，可修改）<input name="model_name" value="${esc(initialModel)}" placeholder="模型名称" required></label>
     <label>API Key<input name="api_key" type="password" placeholder="${isEdit && ch.api_key_set ? '留空保持现有密钥' : '本地模型可留空'}" autocomplete="new-password"></label>
     <label>优先级（越小越优先）<input name="priority" type="number" value="${esc(isEdit ? ch.priority : 100)}"></label>
-    <label>超时（秒）<input name="timeout_sec" type="number" min="5" max="3600" value="${esc(isEdit ? ch.timeout_sec : 600)}"></label>
-    <label>温度（主分析）<input name="temperature_main" type="number" min="0" max="2" step="0.1" value="${esc(isEdit ? ch.temperature_main : 0.2)}"></label>
-    <label>温度（一句话文案）<input name="temperature_side" type="number" min="0" max="2" step="0.1" value="${esc(isEdit ? ch.temperature_side : 0.7)}"></label>
     <label class="check"><input type="checkbox" name="enabled" ${isEdit && ch.enabled ? 'checked' : ''}> 启用该渠道</label>
     ${isEdit && ch.api_key_set ? '<label class="check"><input type="checkbox" name="clear_api_key"> 清除已保存的 API Key</label>' : ''}
-    <label class="wide">额外请求头（JSON，可选）<textarea name="extra_headers" rows="2" placeholder='{"X-Custom": "value"}'>${esc(extra)}</textarea></label>
-    <label class="wide">备注<input name="note" value="${esc(isEdit ? (ch.note || '') : '')}"></label>
+    <details class="wide">
+      <summary>高级设置（显示名称 / 超时 / 温度 / 额外请求头与请求体 / 备注）</summary>
+      <div class="form-grid" style="margin-top:10px">
+        <label>显示名称（可选，留空自动生成）<input name="name" value="${esc(isEdit ? ch.name : '')}" placeholder="可选"></label>
+        <label>超时（秒）<input name="timeout_sec" type="number" min="5" max="3600" value="${esc(isEdit ? ch.timeout_sec : 600)}"></label>
+        <label>温度（主分析）<input name="temperature_main" type="number" min="0" max="2" step="0.1" value="${esc(isEdit ? ch.temperature_main : 0.2)}"></label>
+        <label>温度（一句话文案）<input name="temperature_side" type="number" min="0" max="2" step="0.1" value="${esc(isEdit ? ch.temperature_side : 0.7)}"></label>
+        <label class="wide">额外请求头（JSON，可选）<textarea name="extra_headers" rows="2" placeholder='{"X-Custom": "value"}'>${esc(extraHeaders)}</textarea></label>
+        <label class="wide">额外请求体参数（JSON，可选；高级用途，例如自定义渠道关闭思考）<textarea name="extra_body" rows="2" placeholder='{"thinking": {"type": "disabled"}}'>${esc(extraBody)}</textarea></label>
+        <label class="wide">备注<input name="note" value="${esc(isEdit ? (ch.note || '') : '')}"></label>
+      </div>
+    </details>
     <div class="form-actions"><button class="btn" type="button" data-modal-close>取消</button><button class="btn primary" type="submit">${isEdit ? '保存修改' : '添加渠道'}</button></div>
   </form>`;
-  openModal(isEdit ? `编辑模型渠道` : '添加自定义模型渠道', html, {
+  openModal(isEdit ? '编辑模型渠道' : '添加模型渠道', html, {
     onMount: (overlay) => {
       const form = overlay.querySelector('#channel-form');
+      const providerNameWrap = form.querySelector('#provider-name-wrap');
+      const updateProviderNameVisibility = () => {
+        providerNameWrap.style.display = fv(form, 'provider_key') === 'custom' ? '' : 'none';
+      };
+      updateProviderNameVisibility();
+      const providerSelect = form.elements['provider_key'];
+      providerSelect.addEventListener('change', () => {
+        const key = providerSelect.value;
+        const p = (state.providers || []).find((x) => x.key === key);
+        if (p) {
+          form.elements['base_url'].value = p.base_url || '';
+          form.elements['model_name'].value = p.default_model || '';
+          form.elements['provider_name'].value = '';
+        } else {
+          form.elements['base_url'].value = '';
+          form.elements['model_name'].value = '';
+          form.elements['provider_name'].value = '';
+        }
+        updateProviderNameVisibility();
+      });
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         try {
-          let extraHeaders = null;
-          const eh = fv(form, 'extra_headers').trim();
-          if (eh) extraHeaders = JSON.parse(eh);
+          const key = fv(form, 'provider_key');
+          let provider, base_url, model_name;
+          if (key === 'custom') {
+            provider = fv(form, 'provider_name').trim();
+            if (!provider) throw new Error('请填写自定义服务商名称');
+            base_url = fv(form, 'base_url').trim();
+            model_name = fv(form, 'model_name').trim();
+          } else {
+            const p = (state.providers || []).find((x) => x.key === key);
+            provider = p ? p.provider : key;
+            base_url = fv(form, 'base_url').trim() || (p ? p.base_url : '');
+            model_name = fv(form, 'model_name').trim() || (p ? p.default_model : '');
+          }
+          const parseJsonField = (name, label) => {
+            const raw = fv(form, name).trim();
+            if (!raw) return null;
+            try { return JSON.parse(raw); } catch (err) { throw new Error(`${label} 不是合法 JSON：${err.message}`); }
+          };
           const body = {
             name: fv(form, 'name').trim(),
-            provider: fv(form, 'provider').trim(),
-            base_url: fv(form, 'base_url').trim(),
-            model_name: fv(form, 'model_name').trim(),
+            provider,
+            base_url,
+            model_name,
             api_key: fv(form, 'api_key'),
             priority: Number(fv(form, 'priority') || 100),
             enabled: fb(form, 'enabled'),
             timeout_sec: Number(fv(form, 'timeout_sec') || 600),
             temperature_main: Number(fv(form, 'temperature_main') || 0.2),
             temperature_side: Number(fv(form, 'temperature_side') || 0.7),
-            extra_headers: extraHeaders,
+            extra_headers: parseJsonField('extra_headers', '额外请求头'),
+            extra_body: parseJsonField('extra_body', '额外请求体参数'),
             note: fv(form, 'note').trim(),
           };
           if (isEdit && form.elements['clear_api_key']) body.clear_api_key = fb(form, 'clear_api_key');
@@ -1528,7 +1549,7 @@ actions['logs-refresh'] = () => renderLogs();
 const routes = {
   dashboard: { title: '概览', sub: '总体状态与快捷入口', render: () => renderDashboard() },
   albums: { title: '相册', sub: '挂载与相册管理', render: renderAlbums },
-  channels: { title: '模型渠道', sub: 'AI 模型 API 配置与常用预置', render: renderChannels },
+  channels: { title: '模型渠道', sub: '服务商与模型 API 配置', render: renderChannels },
   prompts: { title: '打分与文案', sub: '打分标准、一句话标准与各项参数', render: renderPrompts },
   tasks: { title: '任务与调度', sub: '全量 / 增量分析、队列与定时任务', render: renderTasks },
   gallery: { title: '照片图库', sub: '查看已打分与已写文案的照片', render: renderGallery },

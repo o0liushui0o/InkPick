@@ -5,3 +5,5 @@ services:
     build:
       context: .
     image: ${INKPICK_IMAGE:-ghcr.io/o0liushui0o/inkpick:latest}
+    # 本地构建时不要从远端拉取，直接用刚构建的镜像
+    pull_policy: never

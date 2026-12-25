@@ -32,10 +32,13 @@ CREATE TABLE IF NOT EXISTS channels (
     temperature_main DOUBLE PRECISION NOT NULL DEFAULT 0.2,
     temperature_side DOUBLE PRECISION NOT NULL DEFAULT 0.7,
     extra_headers JSONB,
+    extra_body JSONB,
     note TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS extra_body JSONB;
 
 CREATE TABLE IF NOT EXISTS albums (
     id SERIAL PRIMARY KEY,

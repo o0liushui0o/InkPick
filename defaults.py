@@ -95,83 +95,123 @@ NUMERIC_BOUNDS = {
     "incremental_interval_minutes": (1, 60 * 24 * 30),
 }
 
+# 内置服务商：只提供默认 API 地址和一个默认模型，用户可在控制台修改；
+# 不再内置大量模型列表，避免模型升级/下线导致配置过时。
 PROVIDERS = [
     {
+        "key": "deepseek",
+        "provider": "DeepSeek",
+        "base_url": "https://api.deepseek.com/chat/completions",
+        "default_model": "deepseek-flash",
+        "homepage": "https://platform.deepseek.com/",
+        "note": "默认 deepseek-flash（支持图像理解）；已自动关闭思考模式",
+    },
+    {
+        "key": "dashscope",
         "provider": "阿里云百炼 · DashScope",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "default_model": "qwen3-vl-plus",
         "homepage": "https://bailian.console.aliyun.com/",
-        "models": [
-            {"model": "qwen3-vl-plus", "label": "Qwen3-VL-Plus", "note": "通义千问3 视觉模型，能力均衡，推荐"},
-            {"model": "qwen3-vl-flash", "label": "Qwen3-VL-Flash", "note": "轻量快速、成本更低"},
-            {"model": "qwen-vl-max", "label": "Qwen-VL-Max", "note": "经典视觉旗舰模型"},
-            {"model": "qwen-vl-plus", "label": "Qwen-VL-Plus", "note": "经典视觉性价比模型"},
-        ],
+        "note": "通义千问视觉模型；自动关闭思考模式",
     },
     {
+        "key": "zhipu",
         "provider": "智谱 AI · BigModel",
         "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        "default_model": "glm-4.5v",
         "homepage": "https://bigmodel.cn/",
-        "models": [
-            {"model": "glm-4.5v", "label": "GLM-4.5V", "note": "智谱多模态视觉推理模型"},
-            {"model": "glm-4v-plus", "label": "GLM-4V-Plus", "note": "智谱视觉旗舰"},
-            {"model": "glm-4v-flash", "label": "GLM-4V-Flash", "note": "智谱免费/低成本视觉模型"},
-        ],
+        "note": "默认 GLM-4.5V；GLM-5.3/5.4 等强制思考模型无法关闭思考",
     },
     {
+        "key": "openai",
         "provider": "OpenAI",
         "base_url": "https://api.openai.com/v1/chat/completions",
+        "default_model": "gpt-4o",
         "homepage": "https://platform.openai.com/",
-        "models": [
-            {"model": "gpt-4o", "label": "GPT-4o", "note": "多模态旗舰"},
-            {"model": "gpt-4o-mini", "label": "GPT-4o-mini", "note": "多模态性价比"},
-            {"model": "gpt-4.1", "label": "GPT-4.1", "note": "OpenAI 新一代旗舰"},
-            {"model": "gpt-4.1-mini", "label": "GPT-4.1-mini", "note": "OpenAI 新一代轻量"},
-        ],
+        "note": "默认非思考视觉模型；使用推理模型时会自动尝试关闭思考",
     },
     {
+        "key": "moonshot",
         "provider": "月之暗面 · Moonshot",
         "base_url": "https://api.moonshot.cn/v1/chat/completions",
+        "default_model": "moonshot-v1-8k-vision-preview",
         "homepage": "https://platform.moonshot.cn/",
-        "models": [
-            {"model": "moonshot-v1-8k-vision-preview", "label": "Kimi Vision 8K", "note": "Kimi 视觉预览模型"},
-            {"model": "moonshot-v1-32k-vision-preview", "label": "Kimi Vision 32K", "note": "Kimi 视觉预览模型（长上下文）"},
-        ],
+        "note": "Kimi 视觉模型（默认模型非思考，可修改）",
     },
     {
+        "key": "siliconflow",
         "provider": "硅基流动 · SiliconFlow",
         "base_url": "https://api.siliconflow.cn/v1/chat/completions",
+        "default_model": "Qwen/Qwen2.5-VL-72B-Instruct",
         "homepage": "https://siliconflow.cn/",
-        "models": [
-            {"model": "Qwen/Qwen2.5-VL-72B-Instruct", "label": "Qwen2.5-VL-72B", "note": "开源视觉大模型，效果好"},
-            {"model": "Qwen/Qwen2.5-VL-32B-Instruct", "label": "Qwen2.5-VL-32B", "note": "开源视觉大模型，均衡"},
-            {"model": "Qwen/Qwen2.5-VL-7B-Instruct", "label": "Qwen2.5-VL-7B", "note": "轻量视觉模型"},
-        ],
+        "note": "默认非思考视觉模型；自动附带关闭思考参数",
     },
     {
+        "key": "openrouter",
         "provider": "OpenRouter",
         "base_url": "https://openrouter.ai/api/v1/chat/completions",
+        "default_model": "qwen/qwen2.5-vl-72b-instruct",
         "homepage": "https://openrouter.ai/",
-        "models": [
-            {"model": "google/gemini-2.5-flash", "label": "Gemini 2.5 Flash", "note": "多模态，速度快"},
-            {"model": "qwen/qwen2.5-vl-72b-instruct", "label": "Qwen2.5-VL-72B", "note": "开源视觉模型"},
-        ],
+        "note": "默认非思考视觉模型；自动附带 reasoning.effort=none",
     },
     {
+        "key": "lmstudio",
         "provider": "本地 · LM Studio",
         "base_url": "http://host.docker.internal:1234/v1/chat/completions",
+        "default_model": "qwen2.5-vl-7b-instruct",
         "homepage": "https://lmstudio.ai/",
-        "models": [
-            {"model": "qwen3-vl-32b-instruct", "label": "Qwen3-VL-32B (LM Studio)", "note": "原项目作者使用的本地模型"},
-        ],
+        "note": "本地视觉模型；默认使用非思考模型（模型名可改）",
     },
     {
+        "key": "ollama",
         "provider": "本地 · Ollama",
         "base_url": "http://host.docker.internal:11434/v1/chat/completions",
+        "default_model": "qwen2.5vl:7b",
         "homepage": "https://ollama.com/",
-        "models": [
-            {"model": "qwen3-vl:32b", "label": "Qwen3-VL 32B (Ollama)", "note": "本地视觉模型"},
-            {"model": "qwen2.5vl:7b", "label": "Qwen2.5-VL 7B (Ollama)", "note": "本地轻量视觉模型"},
-            {"model": "llama3.2-vision:11b", "label": "Llama 3.2 Vision 11B", "note": "本地视觉模型"},
-        ],
+        "note": "本地视觉模型；默认使用非思考模型（模型名可改）",
     },
 ]
+
+_THINKING_OFF_BY_URL = [
+    ("siliconflow", {"enable_thinking": False}),
+    ("dashscope", {"enable_thinking": False}),
+    ("aliyuncs.com", {"enable_thinking": False}),
+    ("bigmodel.cn", {"thinking": {"type": "disabled"}}),
+    ("api.deepseek.com", {"thinking": {"type": "disabled"}}),
+    ("openrouter.ai", {"reasoning": {"effort": "none"}}),
+]
+
+
+def _is_openai_reasoning_model(model: str) -> bool:
+    m = (model or "").strip().lower()
+    return m.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+
+
+def thinking_off_body(provider: str, base_url: str, model_name: str) -> dict:
+    """Return provider-specific request fields that disable model thinking/reasoning.
+
+    InkPick does not use thinking mode. Built-in providers get their documented
+    "thinking disabled" parameter automatically; unknown/custom providers can
+    supply extra request body fields via the channel's ``extra_body`` JSON.
+    """
+    prov = (provider or "").strip().lower()
+    url = (base_url or "").strip().lower()
+    model = (model_name or "").strip().lower()
+    for needle, fields in _THINKING_OFF_BY_URL:
+        if needle in url:
+            return dict(fields)
+    if "api.openai.com" in url or "openai.azure.com" in url:
+        return {"reasoning_effort": "none"} if _is_openai_reasoning_model(model) else {}
+    if "deepseek" in prov:
+        return {"thinking": {"type": "disabled"}}
+    if "智谱" in prov or "zhipu" in prov or "bigmodel" in prov:
+        return {"thinking": {"type": "disabled"}}
+    if "百炼" in prov or "dashscope" in prov or "通义" in prov:
+        return {"enable_thinking": False}
+    if "硅基流动" in prov or "siliconflow" in prov:
+        return {"enable_thinking": False}
+    if "openrouter" in prov:
+        return {"reasoning": {"effort": "none"}}
+    if "openai" in prov:
+        return {"reasoning_effort": "none"} if _is_openai_reasoning_model(model) else {}
+    return {}

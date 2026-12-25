@@ -50,6 +50,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self._send_json(400, {"error": {"message": "invalid json"}})
             return
+        # 测试辅助：记录服务商关闭思考的参数，便于验证请求体。
+        thinking_fields = {
+            k: body[k] for k in ("thinking", "enable_thinking", "reasoning", "reasoning_effort") if k in body
+        }
+        if thinking_fields:
+            print(
+                "[mock-vlm] thinking-control " + json.dumps(thinking_fields, ensure_ascii=False),
+                flush=True,
+            )
         messages = body.get("messages") or []
         system = _message_text(messages[0]) if messages and messages[0].get("role") == "system" else ""
         user_text = ""
