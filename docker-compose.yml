@@ -1,0 +1,90 @@
+# InkPick · 墨选 —— 应用 + PostgreSQL 一键部署
+#
+# 使用（直接拉取已发布镜像）：
+#   cp .env.example .env      # 修改 INKPICK_DB_PASSWORD 等
+#   mkdir -p albums           # 把相册放到 ./albums/xxx，或在下面额外挂载
+#   docker compose up -d
+#   open http://localhost:8765
+#
+# 从源码本地构建（修改代码后）：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# 镜像由 GitHub Actions 自动发布到 ghcr.io/o0liushui0o/inkpick:latest
+#
+# 挂载多个相册目录的两种方式：
+#   1) 把 host 上的相册目录放到 ./albums/ 下面（会出现在控制台"相册"页的挂载发现里）
+#   2) 在 inkpick.volumes 里追加 bind mount，例如：
+#        - /mnt/nas/family:/albums/family:ro
+#        - /mnt/nas/travel:/albums/travel:ro
+#      然后在控制台里添加 /albums/family、/albums/travel
+#
+# 注意：所有相册目录都应该是只读挂载 (:ro)；应用只读取图片，不回写。
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: inkpick-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: inkpick
+      POSTGRES_USER: inkpick
+      POSTGRES_PASSWORD: ${INKPICK_DB_PASSWORD:-inkpick}
+      TZ: Asia/Shanghai
+    volumes:
+      - inkpick-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inkpick -d inkpick"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - inkpick-net
+
+  inkpick:
+    # 默认直接拉取 GitHub Container Registry 上已发布的镜像（由 GitHub Actions 自动构建）。
+    # 如需从本地源码构建：docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+    image: ${INKPICK_IMAGE:-ghcr.io/o0liushui0o/inkpick:latest}
+    container_name: inkpick
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://inkpick:${INKPICK_DB_PASSWORD:-inkpick}@db:5432/inkpick
+      TZ: Asia/Shanghai
+      INKPICK_ALBUMS_DIR: /albums
+      INKPICK_DATA_DIR: /data
+      INKPICK_ADMIN_PASSWORD: ${INKPICK_ADMIN_PASSWORD:-}
+      INKPICK_SECRET_KEY: ${INKPICK_SECRET_KEY:-}
+      INKPICK_ALLOW_ANY_ALBUM_PATH: ${INKPICK_ALLOW_ANY_ALBUM_PATH:-0}
+      INKPICK_SCHEDULER_TICK_SECONDS: ${INKPICK_SCHEDULER_TICK_SECONDS:-30}
+    ports:
+      - "${INKPICK_PORT:-8765}:8765"
+    volumes:
+      # 相册根目录（只读）。把相册放在 ./albums 下，或追加多个 bind mount 到 /albums/<name>
+      - ./albums:/albums:ro
+      # - /mnt/nas/photos1:/albums/photos1:ro
+      # - /mnt/nas/photos2:/albums/photos2:ro
+      # 持久化：缩略图缓存与日志
+      - inkpick-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - inkpick-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=5).status==200 else 1)"]
+      interval: 30s
+      timeout: 6s
+      retries: 5
+      start_period: 40s
+
+volumes:
+  inkpick-pgdata:
+    name: inkpick-pgdata
+  inkpick-data:
+    name: inkpick-data
+
+networks:
+  inkpick-net:
+    name: inkpick-net
+    driver: bridge

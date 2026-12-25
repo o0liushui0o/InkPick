@@ -1,0 +1,7 @@
+# 本地构建镜像的 compose 覆盖文件（源码修改后使用）：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  inkpick:
+    build:
+      context: .
+    image: ${INKPICK_IMAGE:-ghcr.io/o0liushui0o/inkpick:latest}

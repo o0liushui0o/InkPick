@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InkPick · 墨选</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">墨</div>
+        <div>
+          <div class="brand-name">InkPick</div>
+          <div class="brand-sub">墨选 · 照片分析</div>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <a class="nav-item" href="#/dashboard" data-route="dashboard"><span class="nav-ico">◈</span><span>概览</span></a>
+        <a class="nav-item" href="#/albums" data-route="albums"><span class="nav-ico">▦</span><span>相册</span></a>
+        <a class="nav-item" href="#/channels" data-route="channels"><span class="nav-ico">✦</span><span>模型渠道</span></a>
+        <a class="nav-item" href="#/prompts" data-route="prompts"><span class="nav-ico">≡</span><span>打分与文案</span></a>
+        <a class="nav-item" href="#/tasks" data-route="tasks"><span class="nav-ico">▶</span><span>任务与调度</span></a>
+        <a class="nav-item" href="#/gallery" data-route="gallery"><span class="nav-ico">▣</span><span>照片图库</span></a>
+        <a class="nav-item" href="#/database" data-route="database"><span class="nav-ico">◉</span><span>数据库与系统</span></a>
+        <a class="nav-item" href="#/logs" data-route="logs"><span class="nav-ico">☰</span><span>日志</span></a>
+      </nav>
+      <div class="sidebar-foot" id="sidebar-foot">
+        <div class="small muted">InkPick v1.0</div>
+        <a class="link small" href="/logout">退出登录</a>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="page-title">概览</h1>
+          <div id="page-sub" class="page-sub muted small"></div>
+        </div>
+        <div class="topbar-actions">
+          <span id="db-badge" class="badge db-badge" title="数据库连接状态">数据库 —</span>
+          <button id="theme-btn" class="btn small ghost" title="切换明暗主题">☾</button>
+        </div>
+      </header>
+      <section id="content" class="content"></section>
+    </main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

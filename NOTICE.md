@@ -1,0 +1,35 @@
+# Notices and Attribution / 开源致谢
+
+InkPick（墨选）是对开源项目 InkTime 照片分析部分的重构，使用了其代码思路、提示词和数据。以下声明与致谢适用于本项目：
+
+## InkTime
+
+- 项目：**InkTime · 墨水屏回忆相框**
+- 仓库：<https://github.com/dai-hongtao/InkTime>
+- 作者与版权：Copyright (c) 2025 dai-hongtao
+- 许可证：MIT License（许可全文保留在仓库根目录 [LICENSE](LICENSE) 中）
+- 本项目使用/改编的内容：
+  - 照片分析流程（图片预处理、EXIF/GPS 读取、VLM 打分与描述、一句话文案、离线城市匹配、异地加分）；
+  - 内置的「值得回忆度 / 美观程度」打分系统提示词与「一句话文案」系统提示词（system + user）；
+  - 默认评分与后处理参数（并发、超时、冷却、温度、图片长边、JPEG 质量、城市匹配参数、常驻地与异地加分等）；
+  - 离线中文城市名索引 `data/world_cities_zh.csv`；
+  - 部分实现思路与配置字段。
+- 本项目**未包含** InkTime 的 ESP32 固件、墨水屏 `.bin` 渲染、PCB/硬件设计及原来的 WebUI 代码。
+- 依据 MIT License，原版权声明与许可声明已保留，详见 [LICENSE](LICENSE)。本项目新增的 Docker 封装、PostgreSQL 存储、任务队列/调度、Web 控制台、模型渠道管理、多相册挂载等为新增或重写内容。
+
+## GeoNames
+
+- 项目：**GeoNames**
+- 网站：<https://www.geonames.org/>
+- 版权：© GeoNames contributors
+- 许可证：[Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/)
+- 使用内容：`data/world_cities_zh.csv` 中的离线中文城市索引基于 GeoNames 数据制作（该文件复制自 InkTime 的 `data/` 目录）。
+
+## 第三方运行时组件
+
+本项目运行时使用以下开源软件/镜像，它们遵循各自许可证，镜像构建时会从各自的软件源安装：
+
+- Flask、requests、Pillow、pillow-heif、psycopg2-binary、gunicorn、psutil
+- exiftool（libimage-exiftool-perl）
+- PostgreSQL 16（`postgres:16-alpine` 镜像）
+- 前端为原生 HTML/CSS/JavaScript，无外部运行时依赖

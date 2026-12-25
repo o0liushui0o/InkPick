@@ -1,0 +1,327 @@
+from __future__ import annotations
+
+import contextlib
+import re
+import threading
+import time
+from typing import Any, Optional
+
+import psycopg2
+from psycopg2.extras import Json, RealDictCursor
+
+import config
+from defaults import DEFAULT_SETTINGS
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT,
+    base_url TEXT NOT NULL,
+    api_key TEXT,
+    model_name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    timeout_sec INTEGER NOT NULL DEFAULT 600,
+    temperature_main DOUBLE PRECISION NOT NULL DEFAULT 0.2,
+    temperature_side DOUBLE PRECISION NOT NULL DEFAULT 0.7,
+    extra_headers JSONB,
+    note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS albums (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    recursive BOOLEAN NOT NULL DEFAULT TRUE,
+    skip_screenshots BOOLEAN NOT NULL DEFAULT TRUE,
+    extensions JSONB,
+    note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_scan_at TIMESTAMPTZ,
+    last_scan_found INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS photos (
+    id BIGSERIAL PRIMARY KEY,
+    album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    file_size BIGINT NOT NULL DEFAULT 0,
+    file_mtime DOUBLE PRECISION NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    caption TEXT,
+    type TEXT,
+    memory_score DOUBLE PRECISION,
+    beauty_score DOUBLE PRECISION,
+    reason TEXT,
+    side_caption TEXT,
+    width INTEGER,
+    height INTEGER,
+    orientation TEXT,
+    exif_json JSONB,
+    raw_json JSONB,
+    exif_datetime TEXT,
+    exif_date TEXT,
+    exif_make TEXT,
+    exif_model TEXT,
+    exif_iso INTEGER,
+    exif_exposure_time DOUBLE PRECISION,
+    exif_f_number DOUBLE PRECISION,
+    exif_focal_length DOUBLE PRECISION,
+    exif_gps_lat DOUBLE PRECISION,
+    exif_gps_lon DOUBLE PRECISION,
+    exif_gps_alt DOUBLE PRECISION,
+    exif_city TEXT,
+    model_used TEXT,
+    side_model_used TEXT,
+    cost_seconds DOUBLE PRECISION,
+    analyzed_at TIMESTAMPTZ,
+    edited_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (album_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_photos_album ON photos(album_id);
+CREATE INDEX IF NOT EXISTS idx_photos_status ON photos(status);
+CREATE INDEX IF NOT EXISTS idx_photos_memory ON photos(memory_score DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS idx_photos_beauty ON photos(beauty_score DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS idx_photos_analyzed ON photos(analyzed_at DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS idx_photos_exif_date ON photos(exif_date);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id BIGSERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    album_ids JSONB,
+    options JSONB,
+    status TEXT NOT NULL DEFAULT 'queued',
+    total INTEGER NOT NULL DEFAULT 0,
+    processed INTEGER NOT NULL DEFAULT 0,
+    succeeded INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    current_path TEXT,
+    message TEXT,
+    error TEXT,
+    cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+
+CREATE TABLE IF NOT EXISTS job_logs (
+    id BIGSERIAL PRIMARY KEY,
+    job_id BIGINT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+    level TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_logs_job ON job_logs(job_id, id);
+"""
+
+_settings_lock = threading.RLock()
+_SCHEMA_LOCK = threading.Lock()
+_schema_ready = False
+
+
+def connect():
+    return psycopg2.connect(config.DATABASE_URL, connect_timeout=5)
+
+
+@contextlib.contextmanager
+def conn():
+    c = connect()
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def _cur(c, real_dict: bool = True):
+    return c.cursor(cursor_factory=RealDictCursor) if real_dict else c.cursor()
+
+
+def ensure_schema() -> None:
+    global _schema_ready
+    with _SCHEMA_LOCK:
+        if _schema_ready:
+            return
+        with conn() as c:
+            cur = c.cursor()
+            cur.execute(SCHEMA)
+            for key, value in DEFAULT_SETTINGS.items():
+                cur.execute(
+                    "INSERT INTO settings(key, value) VALUES (%s, %s) "
+                    "ON CONFLICT (key) DO NOTHING",
+                    (key, Json(value)),
+                )
+        _schema_ready = True
+
+
+def ping() -> bool:
+    with conn() as c:
+        cur = c.cursor()
+        cur.execute("SELECT 1")
+    return True
+
+
+def _merge_section(section: str, value: Any) -> Any:
+    default = DEFAULT_SETTINGS.get(section)
+    if isinstance(default, dict) and isinstance(value, dict):
+        return {**default, **value}
+    return value if value is not None else default
+
+
+def get_settings() -> dict:
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute("SELECT key, value FROM settings")
+        rows = {r["key"]: r["value"] for r in cur.fetchall()}
+    result: dict = {}
+    for key, default in DEFAULT_SETTINGS.items():
+        result[key] = _merge_section(key, rows.get(key))
+    for key, val in rows.items():
+        if key not in result:
+            result[key] = val
+    return result
+
+
+def save_setting_section(section: str, values: dict) -> dict:
+    """Replace a full section (merged with defaults for safety)."""
+    ensure_schema()
+    merged = _merge_section(section, values)
+    with _settings_lock:
+        with conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES (%s, %s, now()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (section, Json(merged)),
+            )
+    return merged
+
+
+def update_setting_patch(section: str, patch: dict) -> dict:
+    ensure_schema()
+    with _settings_lock:
+        with conn() as c:
+            cur = _cur(c)
+            cur.execute("SELECT value FROM settings WHERE key = %s", (section,))
+            row = cur.fetchone()
+            current = _merge_section(section, row["value"] if row else None)
+            if not isinstance(current, dict):
+                current = {}
+            current.update(patch)
+            cur.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES (%s, %s, now()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (section, Json(current)),
+            )
+    return current
+
+
+def reset_setting_section(section: str) -> dict:
+    ensure_schema()
+    default = DEFAULT_SETTINGS.get(section)
+    if default is None:
+        raise KeyError(section)
+    with _settings_lock:
+        with conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES (%s, %s, now()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (section, Json(default)),
+            )
+    return default
+
+
+def mask_key(key: Optional[str]) -> str:
+    if not key:
+        return ""
+    s = str(key)
+    if len(s) <= 6:
+        return "•" * len(s)
+    return s[:3] + "…" + s[-4:]
+
+
+def channel_public(row: dict) -> dict:
+    out = dict(row)
+    key = out.pop("api_key", None)
+    out["api_key_set"] = bool(key)
+    out["api_key_hint"] = mask_key(key)
+    return out
+
+
+def list_channels(only_enabled: bool = False) -> list[dict]:
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        sql = "SELECT * FROM channels"
+        if only_enabled:
+            sql += " WHERE enabled = TRUE"
+        sql += " ORDER BY priority ASC, id ASC"
+        cur.execute(sql)
+        return [dict(r) for r in cur.fetchall()]
+
+
+def _mask_url(url: str) -> str:
+    try:
+        return re.sub(r"://([^:/@]+):([^@]+)@", r"://\1:***@", url)
+    except Exception:
+        return "***"
+
+
+def db_status() -> dict:
+    started = time.perf_counter()
+    info: dict = {"ok": False, "url": _mask_url(config.DATABASE_URL)}
+    try:
+        with conn() as c:
+            cur = _cur(c)
+            cur.execute("SELECT current_database() AS db, current_setting('server_version') AS ver")
+            row = cur.fetchone()
+            cur.execute("SELECT pg_database_size(current_database()) AS size")
+            size = cur.fetchone()["size"]
+            counts: dict = {}
+            for table in ("albums", "channels", "photos", "jobs", "settings", "job_logs"):
+                cur.execute(f"SELECT COUNT(*) AS n FROM {table}")
+                counts[table] = cur.fetchone()["n"]
+            for st in ("analyzed", "pending", "failed"):
+                cur.execute("SELECT COUNT(*) AS n FROM photos WHERE status = %s", (st,))
+                counts[f"photos_{st}"] = cur.fetchone()["n"]
+            cur.execute("SELECT COUNT(*) AS n FROM channels WHERE enabled = TRUE")
+            counts["channels_enabled"] = cur.fetchone()["n"]
+            cur.execute(
+                "SELECT relname, pg_total_relation_size(relid) AS size_bytes "
+                "FROM pg_stat_user_tables ORDER BY relname"
+            )
+            tables = [dict(r) for r in cur.fetchall()]
+        info.update(
+            ok=True,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            database=row["db"],
+            server_version=row["ver"],
+            size_bytes=size,
+            counts=counts,
+            tables=tables,
+        )
+    except Exception as exc:
+        info.update(ok=False, latency_ms=round((time.perf_counter() - started) * 1000, 2), error=str(exc))
+    return info

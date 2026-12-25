@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""End-to-end verification for InkPick.
+
+ONLY run this against a freshly deployed test stack: it creates test albums and
+a mock channel, disables other enabled channels, edits/restores prompts, and
+stops/starts the database container to test connectivity detection.
+
+  docker run -d --name inkpick-mock-vlm --network inkpick-net \
+      -v "$(pwd)/scripts:/scripts:ro" python:3.12-slim python /scripts/mock_vlm.py
+  # /albums inside the app is read-only: generate fixtures through a one-off
+  # container into the host ./albums directory
+  docker run --rm --entrypoint python -v "$(pwd)/albums:/out" inkpick:latest \
+      /app/scripts/make_test_images.py /out
+  python scripts/e2e_test.py --base http://localhost:8765 \
+      --mock http://inkpick-mock-vlm:18080/v1/chat/completions --albums-host ./albums
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE = "http://localhost:8765"
+MOCK = "http://inkpick-mock-vlm:18080/v1/chat/completions"
+ALBUMS_HOST = "./albums"
+DB_CONTAINER = "inkpick-db"
+DOCKER = "docker"
+
+PASSED = 0
+
+
+def ok(cond: bool, msg: str) -> None:
+    global PASSED
+    if not cond:
+        raise AssertionError("FAIL: " + msg)
+    PASSED += 1
+    print("[PASS]", msg, flush=True)
+
+
+def api(path: str, method: str = "GET", body=None, timeout: float = 120):
+    url = BASE + path
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            ct = resp.headers.get("Content-Type", "")
+            if "application/json" in ct:
+                return resp.status, json.loads(raw)
+            return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            payload = raw.decode("utf-8", "replace")
+        return exc.code, payload
+
+
+def wait_job(job_id: int, timeout: float = 300) -> tuple[dict, list]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        code, d = api(f"/api/jobs/{job_id}")
+        if code == 200 and d["job"]["status"] in ("completed", "failed", "cancelled"):
+            return d["job"], d.get("logs", [])
+        time.sleep(1)
+    raise TimeoutError(f"job {job_id} did not finish in {timeout}s")
+
+
+def run_job(kind: str, album_ids=None, options=None, timeout: float = 300) -> tuple[dict, list]:
+    code, d = api("/api/jobs", "POST", {"kind": kind, "album_ids": album_ids or [], "options": options or {}})
+    ok(code == 201 and "job_id" in d, f"create job {kind}")
+    job, logs = wait_job(int(d["job_id"]), timeout)
+    return job, logs
+
+
+def get_photos(params: str = "") -> dict:
+    code, d = api("/api/photos?" + params)
+    ok(code == 200, f"GET /api/photos?{params}")
+    return d
+
+
+def main() -> None:
+    global BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, DOCKER
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", default=BASE)
+    ap.add_argument("--mock", default=MOCK)
+    ap.add_argument("--albums-host", default=ALBUMS_HOST)
+    ap.add_argument("--db-container", default=DB_CONTAINER)
+    ap.add_argument("--docker", default=DOCKER, help="docker 命令或 docker.cmd 路径")
+    args = ap.parse_args()
+    BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, DOCKER = args.base, args.mock, args.albums_host, args.db_container, args.docker
+
+    # 1. health / db
+    code, d = api("/healthz")
+    ok(code == 200 and d.get("status") == "ok" and d.get("db") == "connected", "healthz ok & db connected")
+    code, d = api("/api/db/status")
+    ok(code == 200 and d["db"]["ok"], "db status ok")
+    ok(bool(d["db"].get("server_version")) and d["db"].get("counts") is not None, "db status has version/counts")
+
+    # 2. prompts preserved from InkTime
+    code, settings = api("/api/settings")
+    code2, defaults = api("/api/defaults")
+    ok(code == 200 and code2 == 200, "get settings/defaults")
+    sp = settings["settings"]["prompts"]
+    dp = defaults["settings"]["prompts"]
+    ok(sp == dp, "default prompts equal InkTime extracted prompts")
+    ok("值得回忆度" in sp["scoring_system"] and "beauty_score" in sp["scoring_system"], "scoring prompt has original standards")
+    ok("旁白" in sp["side_system"] or "电子相框" in sp["side_system"], "side caption prompt has original standards")
+
+    # prompt edit round trip
+    code, _ = api("/api/settings/prompts", "PUT", {**sp, "scoring_system": sp["scoring_system"] + "\n\nTEST_MARKER"})
+    ok(code == 200, "update scoring prompt")
+    _, s2 = api("/api/settings")
+    ok("TEST_MARKER" in s2["settings"]["prompts"]["scoring_system"], "updated prompt persisted")
+    code, _ = api("/api/settings/prompts", "PUT", sp)
+    ok(code == 200, "restore prompts")
+    _, s3 = api("/api/settings")
+    ok(s3["settings"]["prompts"] == dp, "prompts restored to defaults")
+
+    # 3. channels: ensure mock channel
+    code, chs = api("/api/channels")
+    ok(code == 200, "list channels")
+    mock_ch = next((c for c in chs["channels"] if c["name"] == "Mock VLM"), None)
+    if mock_ch:
+        code, _ = api(f"/api/channels/{mock_ch['id']}", "PUT", {
+            "name": "Mock VLM", "provider": "test", "base_url": MOCK, "model_name": "mock-vl",
+            "enabled": True, "priority": 10,
+        })
+        ok(code == 200, "update mock channel")
+        mock_id = mock_ch["id"]
+    else:
+        code, d = api("/api/channels", "POST", {
+            "name": "Mock VLM", "provider": "test", "base_url": MOCK, "model_name": "mock-vl",
+            "enabled": True, "priority": 10, "timeout_sec": 60,
+        })
+        ok(code == 201, "create mock channel")
+        mock_id = d["channel"]["id"]
+    # 确保没有其他启用的渠道干扰预期
+    _, chs = api("/api/channels")
+    for c in chs["channels"]:
+        if c["id"] != mock_id and c["enabled"]:
+            api(f"/api/channels/{c['id']}", "PUT", {"enabled": False})
+    code, t = api(f"/api/channels/{mock_id}/test", "POST")
+    ok(code == 200 and t.get("ok") is True, f"channel test ok: {t}")
+    ok("正常" in (t.get("reply") or ""), "channel test reply contains 正常")
+
+    # 4. albums (created by make_test_images.py on host)
+    code, ad = api("/api/albums")
+    ok(code == 200, "list albums")
+    existing = {a["path"]: a for a in ad["albums"]}
+    album_ids = {}
+    for name in ("test_family", "test_trip"):
+        path = f"/albums/{name}"
+        if path in existing:
+            album_ids[name] = existing[path]["id"]
+        else:
+            code, d = api("/api/albums", "POST", {"name": name, "path": path, "enabled": True})
+            ok(code == 201, f"add album {name}")
+            album_ids[name] = d["album"]["id"]
+    ok(len(album_ids) == 2, "two test albums ready")
+
+    # 5. first incremental analysis
+    job, logs = run_job("incremental")
+    ok(job["status"] == "completed", "first incremental completed")
+    ok(job["failed"] == 0, "first incremental no failures")
+    ok(job["succeeded"] == 5, f"first incremental succeeded 5 (got {job['succeeded']}, total {job['total']})")
+
+    allp = get_photos("page_size=100")
+    photos = [p for p in allp["items"] if p["album_id"] in album_ids.values()]
+    by_name = {p["filename"]: p for p in photos}
+    ok(len(photos) == 5, f"5 photos in db (got {len(photos)})")
+    ok("screenshot_ignore.png" not in by_name, "screenshot skipped")
+    for fn, city, mem, mdate in (
+        ("family1.jpg", "深圳市", 80.0, "2024-05-20"),
+        ("family2.jpg", "", 80.0, "2023-12-01"),
+        ("family3.png", "", 80.0, None),
+        ("trip1.jpg", "北京", 85.0, "2024-06-01"),
+        ("trip2.jpg", "上海", 85.0, "2024-07-15"),
+    ):
+        p = by_name[fn]
+        ok(abs(float(p["memory_score"]) - mem) < 0.01, f"{fn} memory_score {mem}")
+        ok(p["side_caption"] == "测试一句话文案", f"{fn} side_caption ok")
+        ok("测试照片" in (p["caption"] or ""), f"{fn} caption ok")
+        ok(p["model_used"] == "Mock VLM", f"{fn} model_used Mock VLM")
+        ok((p["exif_city"] or "") == city, f"{fn} city {city} (got {p.get('exif_city')})")
+        if mdate:
+            ok(p.get("exif_date") == mdate, f"{fn} exif_date {mdate}")
+
+    # detail has exif/raw JSON
+    fam1 = by_name["family1.jpg"]
+    code, d = api(f"/api/photos/{fam1['id']}")
+    ok(code == 200 and d["photo"]["exif_json"].get("gps_lat") is not None, "photo detail includes exif_json/gps")
+    ok(d["photo"]["raw_json"].get("memory_score") == 80.0, "photo detail includes raw_json")
+
+    # 6. gallery filters/sort/export
+    fam_album = album_ids["test_family"]
+    ok(get_photos(f"album_id={fam_album}")["total"] == 3, "filter by album = 3")
+    ok(get_photos("has_gps=yes")["total"] == 3, "filter has_gps = 3")
+    ok(get_photos("has_side=yes")["total"] >= 5, "filter has_side yes")
+    ok(get_photos("min_memory=84&sort=memory_desc")["total"] == 2, "filter min_memory=84 = 2")
+    first = get_photos("sort=memory_desc")["items"][0]
+    ok(float(first["memory_score"]) >= 85.0, "sort memory_desc first is 85")
+    ok(get_photos("search=" + urllib.parse.quote("北京"))["total"] >= 1, "search city 北京")
+    code, raw = api("/api/photos/export?has_side=yes")
+    ok(code == 200, "export csv status")
+    text = raw.decode("utf-8-sig")
+    ok("side_caption" in text.splitlines()[0] and "trip1.jpg" in text, "csv contains header and trip1")
+
+    # 7. image + thumbnail
+    req = urllib.request.Request(BASE + f"/api/photos/{fam1['id']}/image")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        ok(r.status == 200 and r.headers.get("Content-Type", "").startswith("image/"), "photo image endpoint")
+    req = urllib.request.Request(BASE + f"/api/photos/{fam1['id']}/thumbnail?w=320")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        ok(r.status == 200 and r.headers.get("Content-Type", "").startswith("image/jpeg"), "thumbnail endpoint")
+
+    # 8. manual edit persists & incremental no-op
+    fam2 = by_name["family2.jpg"]
+    code, d = api(f"/api/photos/{fam2['id']}", "PATCH", {"caption": "手工修改标题"})
+    ok(code == 200 and d["photo"]["caption"] == "手工修改标题" and d["photo"]["edited_at"], "manual edit saved")
+    job, _ = run_job("incremental")
+    ok(job["status"] == "completed" and job["succeeded"] == 0, "incremental no-op when nothing changed")
+    code, d = api(f"/api/photos/{fam2['id']}")
+    ok(d["photo"]["caption"] == "手工修改标题", "manual edit preserved")
+
+    # 9. new file → incremental analyzes it; delete → record cleaned
+    family_dir = Path(ALBUMS_HOST) / "test_family"
+    src = family_dir / "family2.jpg"
+    dst = family_dir / "family4.jpg"
+    shutil.copyfile(src, dst)
+    job, logs = run_job("incremental")
+    ok(job["status"] == "completed" and job["succeeded"] == 1, f"incremental new file succeeded 1 (got {job['succeeded']})")
+    ok(get_photos(f"album_id={fam_album}&search=family4")["total"] == 1, "new file in gallery")
+    dst.unlink()
+    job, logs = run_job("incremental")
+    ok(job["status"] == "completed", "incremental after delete completed")
+    log_text = "\n".join(l["message"] for l in logs)
+    ok("清理 1" in log_text or "清理 1 " in log_text, "scan cleaned deleted file record in job log")
+    ok(get_photos(f"album_id={fam_album}&search=family4")["total"] == 0, "deleted file record removed")
+
+    # 10. full analysis re-analyzes all 5
+    job, _ = run_job("full")
+    ok(job["status"] == "completed" and job["succeeded"] == 5 and job["processed"] == 5, f"full analysis all 5 (got {job['succeeded']}/{job['processed']})")
+    code, d = api(f"/api/photos/{fam2['id']}")
+    ok(d["photo"]["caption"].startswith("这是一张测试照片"), "full analysis overwrote manual caption")
+
+    # 11. single re-analysis
+    code, d = api(f"/api/photos/{fam1['id']}/analyze", "POST")
+    ok(code == 200 and "job_id" in d, "single analyze enqueued")
+    job, _ = wait_job(int(d["job_id"]))
+    ok(job["status"] == "completed" and job["succeeded"] == 1, "single analyze succeeded")
+
+    # 12. channel failover: delete mock first so the next call starts from priority 1 (bad channel)
+    code, _ = api(f"/api/channels/{mock_id}", "DELETE")
+    ok(code == 200, "delete mock channel before failover test")
+    code, d = api("/api/channels", "POST", {
+        "name": "Bad Channel", "provider": "test", "base_url": "http://inkpick-mock-vlm:18080/bad/v1/chat/completions",
+        "model_name": "bad-model", "enabled": True, "priority": 1, "timeout_sec": 10,
+    })
+    ok(code == 201, "create bad channel")
+    bad_id = d["channel"]["id"]
+    code, d = api("/api/channels", "POST", {
+        "name": "Mock VLM", "provider": "test", "base_url": MOCK, "model_name": "mock-vl",
+        "enabled": True, "priority": 10, "timeout_sec": 60,
+    })
+    ok(code == 201, "recreate mock channel")
+    mock_id = d["channel"]["id"]
+    code, d = api(f"/api/photos/{fam1['id']}/analyze", "POST")
+    job, logs = wait_job(int(d["job_id"]))
+    ok(job["status"] == "completed" and job["succeeded"] == 1, "failover: single analyze succeeded via fallback")
+    log_text = "\n".join(l["message"] for l in logs)
+    ok("Bad Channel" in log_text and "冷却" in log_text, "failover log shows bad channel cooldown")
+    _, d = api(f"/api/photos/{fam1['id']}")
+    ok(d["photo"]["model_used"] == "Mock VLM", "failover used Mock VLM")
+    api(f"/api/channels/{bad_id}", "DELETE")
+
+    # 13. scheduler: incremental due on next tick
+    code, _ = api("/api/settings/schedule", "PUT", {
+        "incremental_enabled": True, "incremental_interval_minutes": 1,
+        "daily_full_enabled": False, "daily_full_time": "03:00",
+    })
+    ok(code == 200, "enable incremental schedule")
+    _, jobs_before = api("/api/jobs")
+    max_id = max([j["id"] for j in jobs_before["jobs"]] or [0])
+    sched_job = None
+    deadline = time.time() + 140
+    while time.time() < deadline:
+        _, jd = api("/api/jobs")
+        cand = [j for j in jd["jobs"] if j["id"] > max_id and j["kind"] == "incremental" and "scheduler" not in (j.get("message") or "")]
+        if cand:
+            sched_job = cand[0]
+            break
+        time.sleep(2)
+    ok(sched_job is not None, "scheduler enqueued incremental job automatically")
+    api("/api/settings/schedule", "PUT", {
+        "incremental_enabled": False, "incremental_interval_minutes": 60,
+        "daily_full_enabled": False, "daily_full_time": "03:00",
+    })
+    if sched_job:
+        wait_job(int(sched_job["id"]), timeout=120)
+
+    # 14. scheduler: daily full due
+    code, _ = api("/api/settings/schedule", "PUT", {
+        "incremental_enabled": False, "incremental_interval_minutes": 60,
+        "daily_full_enabled": True, "daily_full_time": "00:00",
+    })
+    ok(code == 200, "enable daily full schedule")
+    _, jobs_before = api("/api/jobs")
+    max_id = max([j["id"] for j in jobs_before["jobs"]] or [0])
+    daily_job = None
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        _, jd = api("/api/jobs")
+        cand = [j for j in jd["jobs"] if j["id"] > max_id and j["kind"] == "full"]
+        if cand:
+            daily_job = cand[0]
+            break
+        time.sleep(2)
+    ok(daily_job is not None, "scheduler enqueued daily full job")
+    api("/api/settings/schedule", "PUT", {
+        "incremental_enabled": False, "incremental_interval_minutes": 60,
+        "daily_full_enabled": False, "daily_full_time": "03:00",
+    })
+    if daily_job:
+        wait_job(int(daily_job["id"]), timeout=120)
+
+    # 15. DB down/up detection
+    docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER
+    subprocess.run(f"{docker_cmd} stop {DB_CONTAINER}", shell=True, check=True, capture_output=True)
+    db_down = None
+    for _ in range(10):
+        code, d = api("/api/db/status", timeout=30)
+        if code == 200 and d.get("db", {}).get("ok") is False:
+            db_down = d["db"]
+            break
+        time.sleep(1)
+    ok(db_down is not None, "db status reports down when postgres stopped")
+    subprocess.run(f"{docker_cmd} start {DB_CONTAINER}", shell=True, check=True, capture_output=True)
+    deadline = time.time() + 90
+    db_up = False
+    while time.time() < deadline:
+        time.sleep(2)
+        code, d = api("/api/db/status", timeout=30)
+        if code == 200 and d.get("db", {}).get("ok"):
+            db_up = True
+            break
+    ok(db_up, "db status recovers after postgres start")
+    code, d = api("/healthz", timeout=30)
+    ok(code == 200 and d.get("db") == "connected", "healthz ok after db restart")
+
+    # 16. pages/API smoke
+    code, raw = api("/")
+    ok(code == 200 and b"InkPick" in raw, "index page served")
+    code, raw = api("/static/app.js")
+    ok(code == 200 and b"InkPick" in raw, "app.js served")
+    code, d = api("/api/overview")
+    ok(code == 200 and d["counts"]["albums"] >= 2, "overview counts ok")
+    code, d = api("/api/system")
+    ok(code == 200 and d["background_enabled"] is True, "system info ok")
+    code, d = api("/api/logs?lines=50")
+    ok(code == 200 and isinstance(d.get("lines"), list), "logs endpoint ok")
+
+    print(f"\nALL PASSED ({PASSED} checks)", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"\n[ERROR] {exc}", flush=True)
+        raise

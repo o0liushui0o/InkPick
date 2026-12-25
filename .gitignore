@@ -1,0 +1,18 @@
+# 本地配置与数据
+.env
+albums/
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+
+# 测试产物与本地临时目录
+test-data/
+test-albums/
+.gh/
+.screenshots/
+.edge-profile*/
+.edge-profile2/
+.DS_Store

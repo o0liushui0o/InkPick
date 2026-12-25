@@ -1,0 +1,1282 @@
+from __future__ import annotations
+
+import csv
+import hmac
+import io
+import json
+import logging
+import os
+import platform
+import re
+import secrets
+import socket
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import psutil
+from flask import (
+    Flask,
+    Response,
+    abort,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+)
+from flask.json.provider import DefaultJSONProvider
+from PIL import Image, ImageOps
+from psycopg2.errors import UniqueViolation
+from psycopg2.extras import Json, RealDictCursor
+from werkzeug.exceptions import HTTPException
+
+import analyzer
+import config
+import db
+import defaults
+import jobs
+
+# ---------------------------------------------------------------------------
+# 日志
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+try:
+    from logging.handlers import RotatingFileHandler
+
+    _handler = RotatingFileHandler(
+        str(config.LOG_FILE), maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    )
+    logging.getLogger().addHandler(_handler)
+except Exception:
+    pass
+
+logger = logging.getLogger("inkpick.app")
+
+START_TIME = time.time()
+_thumb_lock = threading.Lock()
+
+
+class ISOJSONProvider(DefaultJSONProvider):
+    def default(self, obj):
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        if isinstance(obj, date):
+            return obj.isoformat()
+        if isinstance(obj, Decimal):
+            return float(obj)
+        if isinstance(obj, Path):
+            return str(obj)
+        return super().default(obj)
+
+
+def _secret_key() -> str:
+    if config.SECRET_KEY:
+        return config.SECRET_KEY
+    key_file = config.DATA_DIR / ".secret_key"
+    try:
+        if key_file.exists():
+            val = key_file.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        val = secrets.token_hex(32)
+        key_file.write_text(val, encoding="utf-8")
+        return val
+    except Exception:
+        return secrets.token_hex(32)
+
+
+app = Flask(__name__, static_folder="static", template_folder="templates")
+app.json = ISOJSONProvider(app)
+app.secret_key = _secret_key()
+app.config.update(
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+    MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+)
+
+job_manager = jobs.JobManager()
+scheduler = jobs.Scheduler(job_manager)
+jobs.manager = job_manager  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# 启动引导
+# ---------------------------------------------------------------------------
+
+
+def _bootstrap() -> None:
+    for attempt in range(1, 31):
+        try:
+            db.ensure_schema()
+            logger.info("database schema ready (attempt %s)", attempt)
+            break
+        except Exception as exc:
+            logger.warning("waiting for database (%s/30): %s", attempt, exc)
+            time.sleep(2)
+    else:
+        logger.error("database not ready after retries; app will keep serving health check failures")
+    try:
+        jobs.recover_orphans()
+    except Exception:
+        logger.exception("recover_orphans failed")
+    if not config.DISABLE_BACKGROUND:
+        job_manager.start()
+        scheduler.start()
+        logger.info("job manager and scheduler started")
+    logger.info("InkPick %s started (%s)", config.APP_VERSION, config.ALBUMS_DIR)
+
+
+_bootstrap()
+
+
+# ---------------------------------------------------------------------------
+# 鉴权
+# ---------------------------------------------------------------------------
+
+
+def _auth_enabled() -> bool:
+    return bool(config.ADMIN_PASSWORD)
+
+
+@app.before_request
+def _check_auth():
+    if not _auth_enabled():
+        return None
+    path = request.path
+    if path in ("/login", "/healthz") or path.startswith("/static/"):
+        return None
+    if session.get("auth"):
+        return None
+    if path.startswith("/api/"):
+        return jsonify(error="未登录或会话已过期"), 401
+    return redirect("/login")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not _auth_enabled():
+        return redirect("/")
+    error = None
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        if hmac.compare_digest(password, config.ADMIN_PASSWORD):
+            session["auth"] = True
+            session.permanent = True
+            logger.info("web console login success")
+            return redirect(request.args.get("next") or "/")
+        error = "密码错误"
+    return render_template("login.html", error=error)
+
+
+@app.route("/logout", methods=["POST", "GET"])
+def logout():
+    session.clear()
+    if _auth_enabled():
+        return redirect("/login")
+    return redirect("/")
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/healthz")
+def healthz():
+    try:
+        db.ping()
+        return jsonify(status="ok", app=config.APP_NAME, version=config.APP_VERSION, db="connected")
+    except Exception as exc:
+        return jsonify(status="error", app=config.APP_NAME, version=config.APP_VERSION, db="disconnected", error=str(exc)), 503
+
+
+@app.errorhandler(Exception)
+def _handle_exception(exc):
+    if isinstance(exc, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify(error=exc.description), exc.code
+        return exc
+    logger.exception("unhandled exception on %s", request.path)
+    return jsonify(error=str(exc)), 500
+
+
+def _bad(message: str, code: int = 400):
+    return jsonify(error=message), code
+
+
+def _to_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "y")
+    return default
+
+
+def _body() -> dict:
+    data = request.get_json(silent=True)
+    if data is None:
+        data = request.form.to_dict()
+    if not isinstance(data, dict):
+        raise ValueError("请求体必须是 JSON 对象")
+    return data
+
+
+def _int_list(value) -> list[int]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [x for x in re.split(r"[,\s]+", value) if x]
+    out = []
+    for item in value:
+        try:
+            out.append(int(item))
+        except Exception:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 设置
+# ---------------------------------------------------------------------------
+
+
+def _validate_section(section: str, payload: dict) -> dict:
+    if section not in defaults.DEFAULT_SETTINGS:
+        raise ValueError("未知设置分区")
+    if not isinstance(payload, dict):
+        raise ValueError("设置内容必须是对象")
+    allowed = defaults.SECTION_KEYS.get(section, [])
+    merged = dict(defaults.DEFAULT_SETTINGS[section])
+    for key in allowed:
+        if key in payload:
+            merged[key] = payload[key]
+
+    value: dict = {}
+    for key in allowed:
+        default = defaults.DEFAULT_SETTINGS[section].get(key)
+        cur = merged.get(key)
+        if isinstance(default, bool):
+            cur = _to_bool(cur, default)
+        elif isinstance(default, int) and not isinstance(default, bool):
+            cur = int(cur)
+        elif isinstance(default, float):
+            cur = float(cur)
+        elif isinstance(default, list):
+            if isinstance(cur, str):
+                cur = [x.strip() for x in re.split(r"[,\n]+", cur) if x.strip()]
+            if not isinstance(cur, list):
+                cur = []
+        elif isinstance(default, str):
+            cur = "" if cur is None else str(cur)
+        elif default is None:
+            cur = None
+        if key in defaults.NUMERIC_BOUNDS and cur is not None:
+            lo, hi = defaults.NUMERIC_BOUNDS[key]
+            if float(cur) < lo or float(cur) > hi:
+                raise ValueError(f"{key} 超出允许范围 [{lo}, {hi}]")
+        value[key] = cur
+
+    if section == "scan":
+        exts: list[str] = []
+        for e in value.get("extensions") or []:
+            e = str(e).strip().lower()
+            if not e:
+                continue
+            if not e.startswith("."):
+                e = "." + e
+            exts.append(e)
+        value["extensions"] = exts or list(defaults.DEFAULT_SETTINGS["scan"]["extensions"])
+        value["exclude_patterns"] = [
+            str(x).strip() for x in (value.get("exclude_patterns") or []) if str(x).strip()
+        ]
+    elif section == "schedule":
+        if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", str(value.get("daily_full_time") or "")):
+            raise ValueError("daily_full_time 必须是 HH:MM 格式")
+    elif section == "prompts":
+        if not str(value.get("scoring_system") or "").strip():
+            raise ValueError("打分标准提示词不能为空")
+        if not str(value.get("scoring_user") or "").strip():
+            raise ValueError("打分用户提示词不能为空")
+    return value
+
+
+@app.get("/api/settings")
+def api_settings_get():
+    return jsonify(settings=db.get_settings())
+
+
+@app.get("/api/defaults")
+def api_defaults():
+    return jsonify(settings=defaults.DEFAULT_SETTINGS, presets=defaults.PROVIDERS)
+
+
+@app.put("/api/settings/<section>")
+def api_settings_put(section: str):
+    try:
+        body = _body()
+        value = _validate_section(section, body)
+        if section == "schedule":
+            current = db.get_settings().get("schedule", {})
+            for k in ("last_incremental_at", "last_daily_full_date"):
+                value[k] = current.get(k)
+        saved = db.save_setting_section(section, value)
+        return jsonify(settings=saved)
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/settings/<section>/reset")
+def api_settings_reset(section: str):
+    if section not in defaults.DEFAULT_SETTINGS:
+        return _bad("未知设置分区", 404)
+    if section == "schedule":
+        current = db.get_settings().get("schedule", {})
+        value = dict(defaults.DEFAULT_SETTINGS["schedule"])
+        for k in ("last_incremental_at", "last_daily_full_date"):
+            value[k] = current.get(k)
+        saved = db.save_setting_section("schedule", value)
+    else:
+        saved = db.reset_setting_section(section)
+    return jsonify(settings=saved)
+
+
+# ---------------------------------------------------------------------------
+# 模型渠道
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/channels")
+def api_channels_list():
+    rows = db.list_channels()
+    return jsonify(channels=[db.channel_public(r) for r in rows])
+
+
+@app.get("/api/presets")
+def api_presets():
+    return jsonify(presets=defaults.PROVIDERS)
+
+
+def _channel_payload(body: dict, existing: dict | None = None) -> dict:
+    existing = existing or {}
+    out: dict = {}
+    for key in ("name", "provider", "base_url", "model_name", "note"):
+        if key in body:
+            out[key] = "" if body[key] is None else str(body[key]).strip()
+    if "priority" in body:
+        out["priority"] = int(body["priority"])
+    if "enabled" in body:
+        out["enabled"] = _to_bool(body["enabled"])
+    if "timeout_sec" in body:
+        v = int(body["timeout_sec"])
+        if v < 5 or v > 3600:
+            raise ValueError("timeout_sec 需在 5~3600 秒之间")
+        out["timeout_sec"] = v
+    for key in ("temperature_main", "temperature_side"):
+        if key in body:
+            v = float(body[key])
+            if v < 0 or v > 2:
+                raise ValueError(f"{key} 需在 0~2 之间")
+            out[key] = v
+    if "extra_headers" in body:
+        eh = body["extra_headers"]
+        if isinstance(eh, str):
+            eh = eh.strip()
+            eh = json.loads(eh) if eh else None
+        if eh is not None and not isinstance(eh, dict):
+            raise ValueError("extra_headers 必须是 JSON 对象")
+        out["extra_headers"] = eh
+    if "api_key" in body:
+        val = body["api_key"]
+        if val:
+            out["api_key"] = str(val).strip()
+        elif _to_bool(body.get("clear_api_key"), False):
+            out["api_key"] = ""
+        elif existing:
+            pass  # 留空表示保持原值
+        else:
+            out["api_key"] = ""
+
+    if existing:
+        merged = {**existing, **out}
+    else:
+        merged = {
+            "name": out.get("name") or out.get("model_name") or "未命名渠道",
+            "provider": out.get("provider", ""),
+            "base_url": out.get("base_url", ""),
+            "api_key": out.get("api_key", ""),
+            "model_name": out.get("model_name", ""),
+            "priority": out.get("priority", 100),
+            "enabled": out.get("enabled", False),
+            "timeout_sec": out.get("timeout_sec", 600),
+            "temperature_main": out.get("temperature_main", 0.2),
+            "temperature_side": out.get("temperature_side", 0.7),
+            "extra_headers": out.get("extra_headers"),
+            "note": out.get("note", ""),
+        }
+    if not str(merged.get("base_url") or "").strip():
+        raise ValueError("base_url 不能为空")
+    if not str(merged.get("model_name") or "").strip():
+        raise ValueError("model_name 不能为空")
+    return merged
+
+
+@app.post("/api/channels")
+def api_channels_create():
+    try:
+        body = _body()
+        data = _channel_payload(body)
+        if not data.get("name"):
+            data["name"] = data.get("model_name", "未命名渠道")
+        if "priority" not in body:
+            with db.conn() as c:
+                cur = c.cursor()
+                cur.execute("SELECT COALESCE(MAX(priority), 0) + 10 AS p FROM channels")
+                data["priority"] = int(cur.fetchone()[0])
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                "INSERT INTO channels(name, provider, base_url, api_key, model_name, priority, enabled, "
+                "timeout_sec, temperature_main, temperature_side, extra_headers, note) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                (
+                    data.get("name"),
+                    data.get("provider"),
+                    data.get("base_url"),
+                    data.get("api_key"),
+                    data.get("model_name"),
+                    int(data.get("priority", 100)),
+                    bool(data.get("enabled", False)),
+                    int(data.get("timeout_sec", 600)),
+                    float(data.get("temperature_main", 0.2)),
+                    float(data.get("temperature_side", 0.7)),
+                    Json(data.get("extra_headers")) if data.get("extra_headers") is not None else None,
+                    data.get("note"),
+                ),
+            )
+            row = dict(cur.fetchone())
+        return jsonify(channel=db.channel_public(row)), 201
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.put("/api/channels/<int:cid>")
+def api_channels_update(cid: int):
+    try:
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
+            cur.execute("SELECT * FROM channels WHERE id = %s", (cid,))
+            existing = cur.fetchone()
+            if not existing:
+                return _bad("渠道不存在", 404)
+            data = _channel_payload(_body(), dict(existing))
+            fields = [
+                "name", "provider", "base_url", "api_key", "model_name", "priority", "enabled",
+                "timeout_sec", "temperature_main", "temperature_side", "extra_headers", "note",
+            ]
+            sets = ", ".join(f"{f} = %s" for f in fields)
+            vals = []
+            for f in fields:
+                v = data.get(f)
+                if f == "extra_headers" and v is not None:
+                    v = Json(v)
+                vals.append(v)
+            vals.append(cid)
+            cur.execute(f"UPDATE channels SET {sets}, updated_at = now() WHERE id = %s RETURNING *", vals)
+            row = dict(cur.fetchone())
+        return jsonify(channel=db.channel_public(row))
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.delete("/api/channels/<int:cid>")
+def api_channels_delete(cid: int):
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute("DELETE FROM channels WHERE id = %s RETURNING id", (cid,))
+        row = cur.fetchone()
+    if not row:
+        return _bad("渠道不存在", 404)
+    return jsonify(ok=True)
+
+
+@app.post("/api/channels/<int:cid>/test")
+def api_channels_test(cid: int):
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM channels WHERE id = %s", (cid,))
+        row = cur.fetchone()
+    if not row:
+        return _bad("渠道不存在", 404)
+    result = analyzer.test_channel(dict(row))
+    return jsonify(result)
+
+
+# ---------------------------------------------------------------------------
+# 相册
+# ---------------------------------------------------------------------------
+
+
+def _album_with_counts(row: dict) -> dict:
+    out = dict(row)
+    for k in ("total", "analyzed", "pending", "failed"):
+        out[k] = int(out.get(k) or 0)
+    return out
+
+
+@app.get("/api/albums")
+def api_albums_list():
+    settings = db.get_settings()
+    exts = settings["scan"].get("extensions") or []
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT a.*, COUNT(p.id) AS total, "
+            "COUNT(p.id) FILTER (WHERE p.status = 'analyzed') AS analyzed, "
+            "COUNT(p.id) FILTER (WHERE p.status = 'pending') AS pending, "
+            "COUNT(p.id) FILTER (WHERE p.status = 'failed') AS failed "
+            "FROM albums a LEFT JOIN photos p ON p.album_id = a.id "
+            "GROUP BY a.id ORDER BY a.id"
+        )
+        albums = [_album_with_counts(r) for r in cur.fetchall()]
+    existing_paths = {a["path"] for a in albums}
+    discovered = []
+    base = config.ALBUMS_DIR
+    if base.exists() and base.is_dir():
+        extset = {
+            str(e).lower() if str(e).startswith(".") else "." + str(e).lower()
+            for e in exts
+            if str(e).strip()
+        }
+        for child in sorted(base.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            count, truncated = _count_images_limited(child, extset)
+            discovered.append(
+                {
+                    "name": child.name,
+                    "path": str(child),
+                    "added": str(child) in existing_paths,
+                    "image_count": count,
+                    "count_truncated": truncated,
+                }
+            )
+    return jsonify(albums=albums, discovered=discovered, albums_dir=str(config.ALBUMS_DIR))
+
+
+def _count_images_limited(root: Path, exts: set[str], max_count: int = 5000) -> tuple[int, bool]:
+    count = 0
+    truncated = False
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                ext = os.path.splitext(name)[1].lower()
+                if ext in exts:
+                    count += 1
+                    if count > max_count:
+                        return max_count, True
+    except Exception:
+        pass
+    return count, truncated
+
+
+def _validate_album_path(raw: str) -> Path:
+    raw = (raw or "").strip()
+    if not raw:
+        raise ValueError("相册路径不能为空")
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        raise ValueError("请填写容器内的绝对路径，例如 /albums/family")
+    try:
+        rp = p.resolve(strict=True)
+    except FileNotFoundError:
+        raise ValueError(f"目录不存在：{raw}（请先在 compose 的 volumes 中挂载）")
+    if not rp.is_dir():
+        raise ValueError(f"路径不是目录：{raw}")
+    if not config.ALLOW_ANY_ALBUM_PATH:
+        base = config.ALBUMS_DIR.resolve()
+        try:
+            rp.relative_to(base)
+        except ValueError:
+            raise ValueError(
+                f"路径必须位于相册根目录 {config.ALBUMS_DIR} 内；请把照片挂载到 /albums/<名称> 后重试"
+            )
+    return rp
+
+
+def _normalize_extensions(value) -> list[str] | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        value = [x.strip() for x in re.split(r"[,\n]+", value) if x.strip()]
+    exts = []
+    for e in value:
+        e = str(e).strip().lower()
+        if not e:
+            continue
+        if not e.startswith("."):
+            e = "." + e
+        exts.append(e)
+    return exts or None
+
+
+@app.post("/api/albums")
+def api_albums_create():
+    try:
+        body = _body()
+        settings = db.get_settings()
+        rp = _validate_album_path(str(body.get("path", "")))
+        name = str(body.get("name") or rp.name or "相册").strip()
+        exts = _normalize_extensions(body.get("extensions"))
+        recursive = _to_bool(body.get("recursive"), bool(settings["scan"].get("recursive", True)))
+        skip_shots = _to_bool(
+            body.get("skip_screenshots"), bool(settings["scan"].get("skip_screenshots", True))
+        )
+        enabled = _to_bool(body.get("enabled"), True)
+        note = str(body.get("note") or "").strip() or None
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                "INSERT INTO albums(name, path, enabled, recursive, skip_screenshots, extensions, note) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (path) DO NOTHING RETURNING *",
+                (
+                    name,
+                    str(rp),
+                    enabled,
+                    recursive,
+                    skip_shots,
+                    Json(exts) if exts else None,
+                    note,
+                ),
+            )
+            row = cur.fetchone()
+            if not row:
+                return _bad("该目录已经添加为相册", 409)
+            row = dict(row)
+        return jsonify(album=_album_with_counts(row)), 201
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.patch("/api/albums/<int:aid>")
+@app.put("/api/albums/<int:aid>")
+def api_albums_update(aid: int):
+    try:
+        body = _body()
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
+            cur.execute("SELECT * FROM albums WHERE id = %s", (aid,))
+            existing = cur.fetchone()
+            if not existing:
+                return _bad("相册不存在", 404)
+            fields = []
+            vals = []
+            if "name" in body:
+                name = str(body["name"] or "").strip()
+                if not name:
+                    raise ValueError("相册名称不能为空")
+                fields.append("name = %s")
+                vals.append(name)
+            for key in ("enabled", "recursive", "skip_screenshots"):
+                if key in body:
+                    fields.append(f"{key} = %s")
+                    vals.append(_to_bool(body[key], bool(existing.get(key))))
+            if "extensions" in body:
+                exts = _normalize_extensions(body["extensions"])
+                fields.append("extensions = %s")
+                vals.append(Json(exts) if exts else None)
+            if "note" in body:
+                fields.append("note = %s")
+                vals.append(str(body["note"] or "").strip() or None)
+            if not fields:
+                return jsonify(album=_album_with_counts(dict(existing)))
+            vals.append(aid)
+            cur.execute(f"UPDATE albums SET {', '.join(fields)} WHERE id = %s RETURNING *", vals)
+            row = dict(cur.fetchone())
+        return jsonify(album=_album_with_counts(row))
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.delete("/api/albums/<int:aid>")
+def api_albums_delete(aid: int):
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute("DELETE FROM albums WHERE id = %s RETURNING id", (aid,))
+        row = cur.fetchone()
+    if not row:
+        return _bad("相册不存在", 404)
+    logger.info("album %s deleted (with its photo records)", aid)
+    return jsonify(ok=True)
+
+
+@app.post("/api/albums/<int:aid>/scan")
+def api_albums_scan(aid: int):
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM albums WHERE id = %s", (aid,))
+        album = cur.fetchone()
+    if not album:
+        return _bad("相册不存在", 404)
+    settings = db.get_settings()
+    try:
+        counts = analyzer.sync_album(
+            dict(album),
+            settings["scan"],
+            cleanup_deleted=bool(settings["scan"].get("cleanup_deleted", True)),
+        )
+    except Exception as exc:
+        return _bad(f"扫描失败：{exc}", 500)
+    return jsonify(counts=counts)
+
+
+@app.post("/api/albums/<int:aid>/analyze")
+def api_albums_analyze(aid: int):
+    body = _body()
+    mode = str(body.get("mode") or "pending")
+    if mode not in ("pending", "full"):
+        return _bad("mode 只能是 pending 或 full")
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute("SELECT id FROM albums WHERE id = %s", (aid,))
+        if not cur.fetchone():
+            return _bad("相册不存在", 404)
+    options: dict = {"force": mode == "full"}
+    if body.get("concurrency") is not None:
+        options["concurrency"] = int(body["concurrency"])
+    if body.get("batch_limit") is not None:
+        options["batch_limit"] = int(body["batch_limit"])
+    job_id = job_manager.enqueue("album", [aid], options)
+    return jsonify(job_id=job_id)
+
+
+# ---------------------------------------------------------------------------
+# 任务
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/jobs")
+def api_jobs_list():
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 100")
+        rows = [dict(r) for r in cur.fetchall()]
+    return jsonify(jobs=rows)
+
+
+@app.post("/api/jobs")
+def api_jobs_create():
+    try:
+        body = _body()
+        kind = str(body.get("kind") or "incremental")
+        if kind not in ("full", "incremental", "album"):
+            return _bad("kind 只能是 full / incremental / album")
+        album_ids = _int_list(body.get("album_ids"))
+        options = body.get("options") if isinstance(body.get("options"), dict) else {}
+        clean_options: dict = {}
+        if options.get("force") is not None:
+            clean_options["force"] = _to_bool(options.get("force"))
+        if options.get("concurrency") is not None:
+            cval = int(options["concurrency"])
+            if cval < 1 or cval > 32:
+                raise ValueError("并发数需在 1~32 之间")
+            clean_options["concurrency"] = cval
+        if options.get("batch_limit") is not None:
+            bval = int(options["batch_limit"])
+            if bval < 0:
+                raise ValueError("batch_limit 不能为负数")
+            clean_options["batch_limit"] = bval
+        if kind == "album" and not album_ids:
+            return _bad("相册分析需要指定 album_ids")
+        job_id = job_manager.enqueue(kind, album_ids or None, clean_options)
+        return jsonify(job_id=job_id), 201
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.get("/api/jobs/<int:jid>")
+def api_jobs_detail(jid: int):
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM jobs WHERE id = %s", (jid,))
+        job = cur.fetchone()
+        if not job:
+            return _bad("任务不存在", 404)
+        cur.execute(
+            "SELECT id, ts, level, message FROM job_logs WHERE job_id = %s ORDER BY id DESC LIMIT 1000",
+            (jid,),
+        )
+        logs = [dict(r) for r in reversed(cur.fetchall())]
+    return jsonify(job=dict(job), logs=logs)
+
+
+@app.post("/api/jobs/<int:jid>/cancel")
+def api_jobs_cancel(jid: int):
+    ok = job_manager.cancel(jid)
+    if not ok:
+        return _bad("任务无法取消（不存在或已结束）", 409)
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------------------
+# 照片图库
+# ---------------------------------------------------------------------------
+
+PHOTO_SORTS = {
+    "memory_desc": "p.memory_score DESC NULLS LAST, p.id DESC",
+    "memory_asc": "p.memory_score ASC NULLS LAST, p.id DESC",
+    "beauty_desc": "p.beauty_score DESC NULLS LAST, p.id DESC",
+    "beauty_asc": "p.beauty_score ASC NULLS LAST, p.id DESC",
+    "analyzed_desc": "p.analyzed_at DESC NULLS LAST, p.id DESC",
+    "analyzed_asc": "p.analyzed_at ASC NULLS LAST, p.id DESC",
+    "date_desc": "p.exif_date DESC NULLS LAST, p.id DESC",
+    "date_asc": "p.exif_date ASC NULLS LAST, p.id DESC",
+    "filename_asc": "p.filename ASC, p.id ASC",
+    "id_desc": "p.id DESC",
+    "id_asc": "p.id ASC",
+}
+
+
+def _photo_filters(args) -> tuple[str, list]:
+    where: list[str] = []
+    params: list = []
+
+    def val(name: str, default: str = "") -> str:
+        return (args.get(name) or default).strip()
+
+    album_id = val("album_id")
+    if album_id.isdigit() and int(album_id) > 0:
+        where.append("p.album_id = %s")
+        params.append(int(album_id))
+    status = val("status")
+    if status in ("analyzed", "pending", "failed"):
+        where.append("p.status = %s")
+        params.append(status)
+    for key, op in (("min_memory", ">="), ("max_memory", "<="), ("min_beauty", ">="), ("max_beauty", "<=")):
+        raw = val(key)
+        if raw:
+            try:
+                num = float(raw)
+            except ValueError:
+                continue
+            col = "p.memory_score" if "memory" in key else "p.beauty_score"
+            where.append(f"{col} {op} %s")
+            params.append(num)
+    has_side = val("has_side")
+    if has_side in ("yes", "true", "1"):
+        where.append("(p.side_caption IS NOT NULL AND p.side_caption <> '')")
+    elif has_side in ("no", "false", "0"):
+        where.append("(p.side_caption IS NULL OR p.side_caption = '')")
+    has_gps = val("has_gps")
+    if has_gps in ("yes", "true", "1"):
+        where.append("(p.exif_gps_lat IS NOT NULL AND p.exif_gps_lon IS NOT NULL)")
+    elif has_gps in ("no", "false", "0"):
+        where.append("(p.exif_gps_lat IS NULL OR p.exif_gps_lon IS NULL)")
+    typ = val("type")
+    if typ:
+        where.append("p.type ILIKE %s")
+        params.append(f"%{typ}%")
+    date_from = val("date_from")
+    if date_from:
+        where.append("p.exif_date >= %s")
+        params.append(date_from)
+    date_to = val("date_to")
+    if date_to:
+        where.append("p.exif_date <= %s")
+        params.append(date_to)
+    analyzed_from = val("analyzed_from")
+    if analyzed_from:
+        where.append("p.analyzed_at >= %s::date")
+        params.append(analyzed_from)
+    analyzed_to = val("analyzed_to")
+    if analyzed_to:
+        where.append("p.analyzed_at < (%s::date + 1)")
+        params.append(analyzed_to)
+    search = val("search")
+    if search:
+        like = f"%{search}%"
+        where.append(
+            "(p.caption ILIKE %s OR COALESCE(p.side_caption,'') ILIKE %s OR COALESCE(p.reason,'') ILIKE %s "
+            "OR p.path ILIKE %s OR p.filename ILIKE %s OR COALESCE(p.type,'') ILIKE %s "
+            "OR COALESCE(p.exif_city,'') ILIKE %s)"
+        )
+        params.extend([like] * 7)
+    return (" AND ".join(where) if where else "TRUE"), params
+
+
+@app.get("/api/photos")
+def api_photos_list():
+    where_sql, params = _photo_filters(request.args)
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except Exception:
+        page = 1
+    try:
+        page_size = int(request.args.get("page_size", "24"))
+    except Exception:
+        page_size = 24
+    page_size = max(1, min(200, page_size))
+    sort = PHOTO_SORTS.get(request.args.get("sort", "analyzed_desc"), PHOTO_SORTS["analyzed_desc"])
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(f"SELECT COUNT(*) AS n FROM photos p WHERE {where_sql}", params)
+        total = int(cur.fetchone()["n"])
+        offset = (page - 1) * page_size
+        cur.execute(
+            "SELECT p.id, p.album_id, a.name AS album_name, p.filename, p.path, p.status, "
+            "p.memory_score, p.beauty_score, p.type, p.caption, p.side_caption, p.reason, "
+            "p.exif_date, p.exif_datetime, p.exif_city, p.exif_gps_lat, p.exif_gps_lon, "
+            "p.width, p.height, p.orientation, p.model_used, p.analyzed_at, p.edited_at, "
+            "p.updated_at, p.cost_seconds, p.attempts, p.error, p.file_size "
+            "FROM photos p JOIN albums a ON a.id = p.album_id "
+            f"WHERE {where_sql} ORDER BY {sort} LIMIT %s OFFSET %s",
+            params + [page_size, offset],
+        )
+        items = [dict(r) for r in cur.fetchall()]
+    pages = max(1, (total + page_size - 1) // page_size)
+    return jsonify(items=items, total=total, page=page, page_size=page_size, pages=pages)
+
+
+@app.get("/api/photos/export")
+def api_photos_export():
+    where_sql, params = _photo_filters(request.args)
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT p.id, a.name AS album_name, p.filename, p.path, p.status, p.memory_score, p.beauty_score, "
+            "p.type, p.caption, p.side_caption, p.reason, p.exif_datetime, p.exif_date, p.exif_city, "
+            "p.exif_make, p.exif_model, p.exif_iso, p.exif_exposure_time, p.exif_f_number, p.exif_focal_length, "
+            "p.exif_gps_lat, p.exif_gps_lon, p.exif_gps_alt, p.width, p.height, p.orientation, "
+            "p.model_used, p.side_model_used, p.cost_seconds, p.analyzed_at, p.edited_at, p.attempts, p.error "
+            "FROM photos p JOIN albums a ON a.id = p.album_id "
+            f"WHERE {where_sql} ORDER BY p.id ASC LIMIT 200000",
+            params,
+        )
+        rows = cur.fetchall()
+    cols = [
+        "id", "album_name", "filename", "path", "status", "memory_score", "beauty_score", "type",
+        "caption", "side_caption", "reason", "exif_datetime", "exif_date", "exif_city", "exif_make",
+        "exif_model", "exif_iso", "exif_exposure_time", "exif_f_number", "exif_focal_length",
+        "exif_gps_lat", "exif_gps_lon", "exif_gps_alt", "width", "height", "orientation",
+        "model_used", "side_model_used", "cost_seconds", "analyzed_at", "edited_at", "attempts", "error",
+    ]
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.writer(buf)
+    writer.writerow(cols)
+    for r in rows:
+        writer.writerow([r.get(k) for k in cols])
+    filename = f"inkpick-photos-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+def _get_photo(pid: int):
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT p.*, a.name AS album_name, a.path AS album_path "
+            "FROM photos p JOIN albums a ON a.id = p.album_id WHERE p.id = %s",
+            (pid,),
+        )
+        row = cur.fetchone()
+    return dict(row) if row else None
+
+
+@app.get("/api/photos/<int:pid>")
+def api_photos_detail(pid: int):
+    row = _get_photo(pid)
+    if not row:
+        return _bad("照片不存在", 404)
+    return jsonify(photo=row)
+
+
+@app.patch("/api/photos/<int:pid>")
+def api_photos_update(pid: int):
+    try:
+        body = _body()
+        row = _get_photo(pid)
+        if not row:
+            return _bad("照片不存在", 404)
+        fields: dict = {}
+        for key in ("caption", "side_caption", "reason", "type"):
+            if key in body:
+                val = body[key]
+                fields[key] = None if val is None else str(val).strip()
+        for key in ("memory_score", "beauty_score"):
+            if key in body:
+                val = body[key]
+                if val is None or val == "":
+                    fields[key] = None
+                else:
+                    num = float(val)
+                    if num < 0 or num > 100:
+                        raise ValueError(f"{key} 需在 0~100 之间")
+                    fields[key] = round(num, 2)
+        if not fields:
+            return jsonify(photo=row)
+        sets = ", ".join(f"{k} = %s" for k in fields)
+        vals = list(fields.values()) + [pid]
+        with db.conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                f"UPDATE photos SET {sets}, edited_at = now(), updated_at = now() WHERE id = %s",
+                vals,
+            )
+        return jsonify(photo=_get_photo(pid))
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.delete("/api/photos/<int:pid>")
+def api_photos_delete(pid: int):
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute("DELETE FROM photos WHERE id = %s RETURNING id", (pid,))
+        row = cur.fetchone()
+    if not row:
+        return _bad("照片不存在", 404)
+    return jsonify(ok=True)
+
+
+@app.post("/api/photos/<int:pid>/analyze")
+def api_photos_analyze(pid: int):
+    row = _get_photo(pid)
+    if not row:
+        return _bad("照片不存在", 404)
+    job_id = job_manager.enqueue("single", None, {"photo_id": pid})
+    return jsonify(job_id=job_id)
+
+
+@app.get("/api/photos/<int:pid>/image")
+def api_photos_image(pid: int):
+    row = _get_photo(pid)
+    if not row:
+        abort(404)
+    p = Path(str(row["path"]))
+    if not p.is_file():
+        return _bad("文件不存在（可能已被移动或删除）", 404)
+    return send_file(p, conditional=True, max_age=3600)
+
+
+@app.get("/api/photos/<int:pid>/thumbnail")
+def api_photos_thumbnail(pid: int):
+    try:
+        w = int(request.args.get("w", "480"))
+    except Exception:
+        w = 480
+    w = max(64, min(1600, w))
+    row = _get_photo(pid)
+    if not row:
+        abort(404)
+    p = Path(str(row["path"]))
+    if not p.is_file():
+        return _bad("文件不存在", 404)
+    cache = config.THUMB_DIR / f"{pid}_{int(float(row.get('file_mtime') or 0))}_{w}.jpg"
+    if not cache.exists():
+        with _thumb_lock:
+            if not cache.exists():
+                try:
+                    with Image.open(p) as im:
+                        im = ImageOps.exif_transpose(im)
+                        if im.mode in ("RGBA", "LA"):
+                            bg = Image.new("RGB", im.size, (255, 255, 255))
+                            bg.paste(im, mask=im.split()[-1])
+                            im = bg
+                        elif im.mode != "RGB":
+                            im = im.convert("RGB")
+                        im.thumbnail((w, w), Image.LANCZOS)
+                        tmp = cache.with_suffix(".tmp")
+                        im.save(tmp, format="JPEG", quality=82, optimize=True)
+                        tmp.replace(cache)
+                except Exception as exc:
+                    return _bad(f"缩略图生成失败：{exc}", 500)
+    return send_file(cache, mimetype="image/jpeg", max_age=86400)
+
+
+# ---------------------------------------------------------------------------
+# 数据库 / 系统 / 日志 / 概览
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/overview")
+def api_overview():
+    settings = db.get_settings()
+    status = db.db_status()
+    counts: dict = {}
+    active_jobs: list[dict] = []
+    recent_jobs: list[dict] = []
+    try:
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
+            cur.execute(
+                "SELECT COUNT(*) AS albums, COUNT(*) FILTER (WHERE enabled) AS albums_enabled FROM albums"
+            )
+            counts.update(dict(cur.fetchone()))
+            cur.execute("SELECT COUNT(*) AS photos FROM photos")
+            counts["photos"] = int(cur.fetchone()["photos"])
+            for st in ("analyzed", "pending", "failed"):
+                cur.execute("SELECT COUNT(*) AS n FROM photos WHERE status = %s", (st,))
+                counts[f"photos_{st}"] = int(cur.fetchone()["n"])
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM photos WHERE side_caption IS NOT NULL AND side_caption <> ''"
+            )
+            counts["with_side_caption"] = int(cur.fetchone()["n"])
+            cur.execute(
+                "SELECT COUNT(*) AS n FROM photos WHERE exif_gps_lat IS NOT NULL AND exif_gps_lon IS NOT NULL"
+            )
+            counts["with_gps"] = int(cur.fetchone()["n"])
+            cur.execute("SELECT COUNT(*) AS n FROM channels")
+            counts["channels"] = int(cur.fetchone()["n"])
+            cur.execute("SELECT COUNT(*) AS n FROM channels WHERE enabled")
+            counts["channels_enabled"] = int(cur.fetchone()["n"])
+            cur.execute("SELECT MAX(analyzed_at) AS last FROM photos WHERE analyzed_at IS NOT NULL")
+            last_analyzed = cur.fetchone()["last"]
+            cur.execute("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id ASC")
+            active_jobs = [dict(r) for r in cur.fetchall()]
+            cur.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 8")
+            recent_jobs = [dict(r) for r in cur.fetchall()]
+    except Exception as exc:
+        logger.exception("overview query failed")
+        counts["error"] = str(exc)
+        last_analyzed = None
+    sched = settings.get("schedule", {})
+    now_utc = datetime.now(timezone.utc)
+    next_incremental = None
+    if sched.get("incremental_enabled"):
+        interval = float(sched.get("incremental_interval_minutes") or 60)
+        raw = sched.get("last_incremental_at")
+        last = None
+        if raw:
+            try:
+                last = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+            except Exception:
+                last = None
+        due = (last + timedelta(minutes=interval)) if last else now_utc
+        next_incremental = due.isoformat() if due >= now_utc else now_utc.isoformat()
+    return jsonify(
+        app={"name": config.APP_NAME, "name_zh": config.APP_NAME_ZH, "version": config.APP_VERSION},
+        counts=counts,
+        db=status,
+        settings=settings,
+        active_jobs=active_jobs,
+        recent_jobs=recent_jobs,
+        last_analyzed_at=last_analyzed,
+        next_incremental_at=next_incremental,
+        scheduler_tick_seconds=config.SCHEDULER_TICK_SECONDS,
+    )
+
+
+@app.get("/api/db/status")
+def api_db_status():
+    return jsonify(db=db.db_status())
+
+
+@app.get("/api/system")
+def api_system():
+    vm = psutil.virtual_memory()
+    disk_data = psutil.disk_usage(str(config.DATA_DIR))
+    albums_usage = None
+    if config.ALBUMS_DIR.exists():
+        try:
+            albums_usage = psutil.disk_usage(str(config.ALBUMS_DIR))._asdict()
+        except Exception:
+            albums_usage = None
+    try:
+        proc = psutil.Process()
+        uptime = max(0.0, time.time() - proc.create_time())
+    except Exception:
+        uptime = time.time() - START_TIME
+    return jsonify(
+        app={"name": config.APP_NAME, "name_zh": config.APP_NAME_ZH, "version": config.APP_VERSION},
+        python=platform.python_version(),
+        platform=platform.platform(),
+        hostname=socket.gethostname(),
+        cpu_count=os.cpu_count(),
+        loadavg=list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        memory={
+            "total": vm.total,
+            "available": vm.available,
+            "percent": vm.percent,
+        },
+        disk_data={
+            "total": disk_data.total,
+            "used": disk_data.used,
+            "free": disk_data.free,
+            "percent": disk_data.percent,
+        },
+        disk_albums=albums_usage,
+        paths={
+            "albums_dir": str(config.ALBUMS_DIR),
+            "data_dir": str(config.DATA_DIR),
+            "log_file": str(config.LOG_FILE),
+        },
+        database={"url": db._mask_url(config.DATABASE_URL)},
+        uptime_seconds=round(uptime, 1),
+        background_enabled=not config.DISABLE_BACKGROUND,
+        scheduler_tick_seconds=config.SCHEDULER_TICK_SECONDS,
+    )
+
+
+@app.get("/api/logs")
+def api_logs():
+    try:
+        lines = int(request.args.get("lines", "200"))
+    except Exception:
+        lines = 200
+    lines = max(1, min(5000, lines))
+    path = config.LOG_FILE
+    content = ""
+    if path.exists():
+        try:
+            with path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 512 * 1024))
+                content = f.read().decode("utf-8", errors="replace")
+        except Exception:
+            content = ""
+    all_lines = content.splitlines()[-lines:]
+    return jsonify(lines=all_lines, file=str(path), count=len(all_lines))
+
+
+@app.get("/api/logs/download")
+def api_logs_download():
+    if not config.LOG_FILE.exists():
+        return _bad("日志文件不存在", 404)
+    return send_file(
+        config.LOG_FILE,
+        as_attachment=True,
+        download_name="inkpick.log",
+        mimetype="text/plain",
+    )
+
+
+@app.get("/api/logout")
+def api_logout_get():
+    session.clear()
+    return jsonify(ok=True)
+
+
+# 兼容 gunicorn 直接引用
+application = app
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=config.PORT, debug=False)

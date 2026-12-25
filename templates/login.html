@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · InkPick 墨选</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-page">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="logo">墨</div>
+      <div>
+        <div class="brand-name">InkPick</div>
+        <div class="brand-sub">墨选 · 照片分析控制台</div>
+      </div>
+    </div>
+    <form method="post" action="/login">
+      <label class="login-label">访问密码</label>
+      <input type="password" name="password" class="login-input" autofocus required placeholder="请输入管理员密码">
+      {% if error %}<div class="login-error">{{ error }}</div>{% endif %}
+      <button class="btn primary login-btn" type="submit">进入控制台</button>
+    </form>
+    <div class="login-hint">密码由环境变量 INKPICK_ADMIN_PASSWORD 设置</div>
+  </div>
+</body>
+</html>
