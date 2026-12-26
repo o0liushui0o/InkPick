@@ -107,13 +107,14 @@ CREATE INDEX IF NOT EXISTS idx_photos_memory ON photos(memory_score DESC NULLS L
 CREATE INDEX IF NOT EXISTS idx_photos_beauty ON photos(beauty_score DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS idx_photos_analyzed ON photos(analyzed_at DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS idx_photos_exif_date ON photos(exif_date);
-CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
 
+-- 旧库迁移：必须先补列，再为新列建索引；否则已有 photos 表时 CREATE INDEX 会失败。
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_error TEXT;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_recognized_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
 
 CREATE TABLE IF NOT EXISTS persons (
     id BIGSERIAL PRIMARY KEY,

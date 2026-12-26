@@ -105,7 +105,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.2.0"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.2.1"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -145,7 +145,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.2.0`、`1.2` 等（推送 `v1.2.0` 标签时生成）。
+- 版本标签：`1.2.1`、`1.2` 等（推送 `v1.2.1` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -159,7 +159,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.2.0 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.2.1 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
@@ -475,7 +475,7 @@ Windows 上宿主机的 `docker` 可能由 `~/.local/bin/docker.cmd` 提供，�
 
 > Windows Git Bash 下 `$(pwd)` 得到的是 `/c/...`，本机 Docker 包装器不会转换这种路径；绑定挂载请直接写 `C:/Users/...`。脚本内的 `--albums-host` 仍是宿主机路径。
 
-测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、数据库断连/恢复检测、页面与静态资源等（当前共 **137** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
+测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **145** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
 
 ```bash
 docker rm -f inkpick-mock-vlm

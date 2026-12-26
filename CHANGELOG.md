@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.1] - 2026-12-26
+
+### Fixed
+
+- 修复从旧版本（含 1.1.0 及更早）升级到 1.2.0 时启动失败的问题：`CREATE INDEX idx_photos_face_status` 原本写在 `ALTER TABLE photos ADD COLUMN face_status` 之前，旧 `photos` 表没有该列会导致 `column "face_status" does not exist`，进而让 scheduler、FaceManager 和 API 全部报错。
+- 现在先补 `photos` 的人脸列，再创建 `idx_photos_face_status` 索引；旧数据库第一次启动会自动补列、创建 `persons` / `faces` / `person_relations` 表和索引，并恢复 `face` 默认设置，不需要手动 SQL 或删除数据卷。
+- e2e 新增旧版结构迁移验证：删除 1.2 新增的列/表和 face 设置后重启应用，验证自动迁移与 API 恢复；测试总数从 137 增至 145。
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

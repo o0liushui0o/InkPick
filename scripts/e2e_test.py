@@ -38,6 +38,7 @@ BASE = "http://localhost:8765"
 MOCK = "http://inkpick-mock-vlm:18080/v1/chat/completions"
 ALBUMS_HOST = "./albums"
 DB_CONTAINER = "inkpick-db"
+APP_CONTAINER = "inkpick"
 DOCKER = "docker"
 
 PASSED = 0
@@ -96,15 +97,18 @@ def get_photos(params: str = "") -> dict:
 
 
 def main() -> None:
-    global BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, DOCKER
+    global BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, APP_CONTAINER, DOCKER
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--mock", default=MOCK)
     ap.add_argument("--albums-host", default=ALBUMS_HOST)
     ap.add_argument("--db-container", default=DB_CONTAINER)
+    ap.add_argument("--app-container", default=APP_CONTAINER)
     ap.add_argument("--docker", default=DOCKER, help="docker 命令或 docker.cmd 路径")
     args = ap.parse_args()
-    BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, DOCKER = args.base, args.mock, args.albums_host, args.db_container, args.docker
+    BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, APP_CONTAINER, DOCKER = (
+        args.base, args.mock, args.albums_host, args.db_container, args.app_container, args.docker
+    )
 
     # 1. health / db
     code, d = api("/healthz")
@@ -494,7 +498,7 @@ def main() -> None:
     code, d = api("/healthz", timeout=30)
     ok(code == 200 and d.get("db") == "connected", "healthz ok after db restart")
 
-    # 16. pages/API smoke
+    # 17. pages/API smoke
     code, raw = api("/")
     ok(code == 200 and b"InkPick" in raw, "index page served")
     code, raw = api("/static/app.js")
@@ -505,6 +509,46 @@ def main() -> None:
     ok(code == 200 and d["background_enabled"] is True, "system info ok")
     code, d = api("/api/logs?lines=50")
     ok(code == 200 and isinstance(d.get("lines"), list), "logs endpoint ok")
+
+    # 18. legacy schema migration: remove what 1.2 added while keeping old photos table
+    legacy_sql = (
+        "ALTER TABLE photos DROP COLUMN IF EXISTS face_status; "
+        "ALTER TABLE photos DROP COLUMN IF EXISTS face_attempts; "
+        "ALTER TABLE photos DROP COLUMN IF EXISTS face_error; "
+        "ALTER TABLE photos DROP COLUMN IF EXISTS face_count; "
+        "ALTER TABLE photos DROP COLUMN IF EXISTS face_recognized_at; "
+        "DROP TABLE IF EXISTS person_relations, faces, persons CASCADE; "
+        "DELETE FROM settings WHERE key='face';"
+    )
+    cp = subprocess.run(
+        f'{docker_cmd} exec {DB_CONTAINER} psql -U inkpick -d inkpick -v ON_ERROR_STOP=1 -c "{legacy_sql}"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0, f"simulate legacy schema: {cp.stderr[:200]}")
+    cp = subprocess.run(f"{docker_cmd} restart {APP_CONTAINER}", shell=True, capture_output=True, text=True)
+    ok(cp.returncode == 0, "restart app for schema migration")
+    migrated = False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            code, d = api("/healthz", timeout=15)
+            if code == 200 and d.get("db") == "connected":
+                migrated = True
+                break
+        except Exception:
+            pass
+        time.sleep(2)
+    ok(migrated, "app recovers after legacy schema migration")
+    code, d = api("/api/settings")
+    face_migrated = (d.get("settings") or {}).get("face") if code == 200 else None
+    ok(code == 200 and isinstance(face_migrated, dict), "migration restores face settings defaults")
+    ok(face_migrated.get("enabled") is False, "migrated face defaults disabled")
+    code, d = api("/api/faces/status")
+    ok(code == 200 and d["face"]["state"] == "disabled", "face status works after migration")
+    code, d = api("/api/persons")
+    ok(code == 200 and isinstance(d.get("persons"), list), "persons table available after migration")
+    code, d = api("/api/photos?face_status=done&page_size=1")
+    ok(code == 200, "photos face_status column available after migration")
 
     print(f"\nALL PASSED ({PASSED} checks)", flush=True)
 
