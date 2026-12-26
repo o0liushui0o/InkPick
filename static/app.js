@@ -16,6 +16,12 @@ const state = {
   albums: [],
   channels: [],
   providers: [],
+  faceModelPacks: [],
+  faceStatus: null,
+  faceSettings: {},
+  persons: [],
+  unassignedFaces: [],
+  unassignedTotal: 0,
   pollTimer: null,
   modalTimer: null,
 };
@@ -257,6 +263,29 @@ function photoStatusBadge(s) {
   return `<span class="badge ${cls}">${label}</span>`;
 }
 
+function faceStatusBadge(s) {
+  const map = {
+    pending: ['待识别人脸', ''],
+    processing: ['人脸识别中', 'blue'],
+    done: ['已识别人脸', 'ok'],
+    failed: ['人脸识别失败', 'err'],
+  };
+  const [label, cls] = map[s] || ['未识别人脸', ''];
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+
+function faceThumbUrl(faceId) {
+  return `/api/faces/${encodeURIComponent(faceId)}/thumb`;
+}
+
+function parseTags(value) {
+  return String(value || '')
+    .replace(/，/g, ',')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
 function jobCardHtml(j, showCancel = true) {
   const total = Number(j.total || 0);
   const processed = Number(j.processed || 0);
@@ -410,7 +439,7 @@ async function renderDashboard(silent = false) {
           <button class="btn" data-action="quick-full">全量重分析</button>
         </div>
       </div>
-      ${noChannels ? '<div class="alert warn">还没有启用的模型渠道，请先到 <a href="#/channels">模型渠道</a> 添加并启用至少一个（内置了常用模型预置）。</div>' : ''}
+      ${noChannels ? '<div class="alert warn">还没有启用的模型渠道，请先到 <a href="#/channels">模型渠道</a> 添加并启用至少一个（内置了常用服务商）。</div>' : ''}
       ${noAlbums ? '<div class="alert warn">还没有添加相册，请先到 <a href="#/albums">相册</a> 添加已挂载到容器的照片目录。</div>' : ''}
       ${!db.ok ? `<div class="alert err">数据库连接异常：${esc(db.error || '未知错误')}</div>` : ''}
       <div class="stats-grid">
@@ -420,6 +449,7 @@ async function renderDashboard(silent = false) {
         <div class="stat"><div class="stat-label">待分析</div><div class="stat-value blue">${c.photos_pending || 0}</div><div class="stat-sub">新增 / 变更 / 失败重试</div></div>
         <div class="stat"><div class="stat-label">失败</div><div class="stat-value red">${c.photos_failed || 0}</div><div class="stat-sub">可在图库筛选查看</div></div>
         <div class="stat"><div class="stat-label">一句话文案</div><div class="stat-value accent">${c.with_side_caption || 0}</div><div class="stat-sub">已写旁白短句</div></div>
+        <div class="stat"><div class="stat-label">人物</div><div class="stat-value accent">${c.persons || 0}</div><div class="stat-sub">${c.faces || 0} 张人脸 · 未分组 ${c.unassigned_faces || 0}</div></div>
       </div>
       <div class="grid-2">
         <div class="card">
@@ -893,6 +923,13 @@ const SETTING_SPECS = {
     city_max_distance_km: 'number', city_grid_deg: 'number',
   },
   scan: { extensions: 'list', skip_screenshots: 'bool', recursive: 'bool', exclude_patterns: 'list', cleanup_deleted: 'bool' },
+  face: {
+    enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', match_threshold: 'number',
+    cluster_threshold: 'number', det_size: 'number', det_score_threshold: 'number', min_face_size_px: 'number',
+    max_faces_per_photo: 'number', image_max_edge: 'number', threads: 'number', max_attempts: 'number',
+    resource_guard_enabled: 'bool', guard_resume_seconds: 'number', cpu_threshold_percent: 'number',
+    memory_threshold_percent: 'number', min_free_memory_mb: 'number',
+  },
 };
 
 function collectBySpec(form, spec) {
@@ -944,11 +981,17 @@ async function renderPrompts() {
     const [sd, dd] = await Promise.all([api('/api/settings'), api('/api/defaults')]);
     state.settings = sd.settings;
     state.defaults = dd.settings;
+    state.faceModelPacks = dd.face_model_packs || [];
     const s = sd.settings;
     const prompts = s.prompts;
     const analysis = s.analysis;
     const scoring = s.scoring;
     const scan = s.scan;
+    const face = s.face;
+    const facePackOptions = (state.faceModelPacks.length
+      ? state.faceModelPacks.map((p) => `<option value="${esc(p.key)}" ${face.model_pack === p.key ? 'selected' : ''}>${esc(p.label || p.key)}</option>`).join('')
+      : `<option value="${esc(face.model_pack)}">${esc(face.model_pack)}</option>`);
+    const facePackNotes = (state.faceModelPacks || []).map((p) => `${p.key}：${p.note || ''}`).join('；');
 
     contentEl().innerHTML = `
       <div class="card">
@@ -998,6 +1041,42 @@ async function renderPrompts() {
         </form>
       </div>
 
+      <div class="card" id="face-settings">
+        <div class="card-head"><h3>本地人脸识别</h3><div class="form-row"><button class="btn small" type="button" id="face-fill-defaults">填入默认</button><button class="btn small primary" type="button" id="face-save">保存</button></div></div>
+        <p class="hint" style="margin-top:0">本地离线识别，使用 InsightFace 模型；默认关闭。第一次启用会下载模型到 <code>/data/models/insightface</code>（需要联网），模型包可随时切换。极低配用 buffalo_sc，资源紧张用 buffalo_s，默认 buffalo_l 更利于宝宝跨年龄识别；antelopev2 更慢更占内存。模型来自 InsightFace，其预训练模型仅限非商业研究用途，商业使用需向 InsightFace 取得授权。</p>
+        <form id="form-face" class="settings-grid">
+          <label class="check"><input type="checkbox" name="enabled" ${face.enabled ? 'checked' : ''}> 启用人脸识别（后台自动识别未处理照片）</label>
+          <label class="check"><input type="checkbox" name="require_before_analysis" ${face.require_before_analysis ? 'checked' : ''}> 仅对已人脸识别的照片打分（未识别会等待）</label>
+          <label>模型包<select name="model_pack">${facePackOptions}</select></label>
+          <label>人物匹配阈值（0.1-0.95，越低越宽松）<input type="number" name="match_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.match_threshold)}"></label>
+          <label>自动聚合阈值（0.1-0.95）<input type="number" name="cluster_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.cluster_threshold)}"></label>
+          <div class="span-3 small muted">${esc(facePackNotes)}</div>
+          <details class="span-3">
+            <summary>高级识别参数（一般不用改）</summary>
+            <div class="settings-grid" style="margin-top:10px">
+              <label>检测输入尺寸（像素，320-1280）<input type="number" name="det_size" min="320" max="1280" step="32" value="${esc(face.det_size)}"></label>
+              <label>检测置信度阈值<input type="number" name="det_score_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.det_score_threshold)}"></label>
+              <label>最小人脸边长（像素）<input type="number" name="min_face_size_px" min="8" max="512" value="${esc(face.min_face_size_px)}"></label>
+              <label>每张照片最多人脸数<input type="number" name="max_faces_per_photo" min="1" max="100" value="${esc(face.max_faces_per_photo)}"></label>
+              <label>识别前缩放长边（0=不缩放）<input type="number" name="image_max_edge" min="0" max="20000" value="${esc(face.image_max_edge)}"></label>
+              <label>推理线程数（1-4）<input type="number" name="threads" min="1" max="4" value="${esc(face.threads)}"></label>
+              <label>失败照片最多尝试次数<input type="number" name="max_attempts" min="1" max="20" value="${esc(face.max_attempts)}"></label>
+            </div>
+          </details>
+          <details class="span-3">
+            <summary>资源保护（系统占用超过阈值自动暂停人脸识别）</summary>
+            <div class="settings-grid" style="margin-top:10px">
+              <label class="check"><input type="checkbox" name="resource_guard_enabled" ${face.resource_guard_enabled ? 'checked' : ''}> 启用资源保护</label>
+              <label>系统 CPU 占用阈值（%）<input type="number" name="cpu_threshold_percent" min="1" max="100" step="1" value="${esc(face.cpu_threshold_percent)}"></label>
+              <label>系统内存占用阈值（%）<input type="number" name="memory_threshold_percent" min="1" max="100" step="1" value="${esc(face.memory_threshold_percent)}"></label>
+              <label>最少可用内存（MB）<input type="number" name="min_free_memory_mb" min="0" step="32" value="${esc(face.min_free_memory_mb)}"></label>
+              <label>暂停后重试间隔（秒）<input type="number" name="guard_resume_seconds" min="1" max="3600" value="${esc(face.guard_resume_seconds)}"></label>
+            </div>
+          </details>
+        </form>
+        <div class="hint">资源保护同时检查整机 CPU、内存占用和可用内存；超限时人脸后台会暂停并在资源恢复后继续。人脸识别只在后台单线程执行，不会阻塞其他分析任务；开启“仅对已人脸识别照片打分”后，分析任务会等待对应照片识别完成。</div>
+      </div>
+
       <div class="card">
         <div class="card-head"><h3>打分规则参数</h3><div class="form-row"><button class="btn small" type="button" id="scoring-fill-defaults">填入默认</button><button class="btn small primary" type="button" id="scoring-save">保存</button></div></div>
         <form id="form-scoring" class="settings-grid">
@@ -1028,6 +1107,7 @@ async function renderPrompts() {
     const formAnalysis = document.getElementById('form-analysis');
     const formScoring = document.getElementById('form-scoring');
     const formScan = document.getElementById('form-scan');
+    const formFace = document.getElementById('form-face');
 
     document.getElementById('prompts-save').addEventListener('click', async () => {
       try {
@@ -1081,6 +1161,13 @@ async function renderPrompts() {
     document.getElementById('scan-fill-defaults').addEventListener('click', () => {
       fillBySpec(formScan, 'scan', SETTING_SPECS.scan, state.defaults.scan);
       toast('已填入默认扫描设置（点击“保存”生效）');
+    });
+    document.getElementById('face-save').addEventListener('click', async () => {
+      try { await saveSection('face', collectBySpec(formFace, SETTING_SPECS.face)); } catch (e) { toast(e.message, 'err'); }
+    });
+    document.getElementById('face-fill-defaults').addEventListener('click', () => {
+      fillBySpec(formFace, 'face', SETTING_SPECS.face, state.defaults.face);
+      toast('已填入默认人脸设置（点击“保存”生效）');
     });
     $$('textarea[data-counter]').forEach((ta) => ta.addEventListener('input', updateCounters));
     updateCounters();
@@ -1238,6 +1325,7 @@ async function renderGallery() {
         <div class="filter-grid">
           <label>相册<select name="album_id"><option value="">全部相册</option>${albums.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
           <label>状态<select name="status"><option value="">全部状态</option><option value="analyzed">已分析</option><option value="pending">待分析</option><option value="failed">失败</option></select></label>
+          <label>人脸<select name="face_status"><option value="">不限</option><option value="pending">待识别</option><option value="processing">识别中</option><option value="done">已识别</option><option value="failed">识别失败</option></select></label>
           <label>回忆分 ≥<input type="number" name="min_memory" min="0" max="100" step="0.1" placeholder="0"></label>
           <label>美观分 ≥<input type="number" name="min_beauty" min="0" max="100" step="0.1" placeholder="0"></label>
           <label>一句话文案<select name="has_side"><option value="">不限</option><option value="yes">已有</option><option value="no">没有</option></select></label>
@@ -1286,7 +1374,7 @@ function galleryParams(page) {
   const form = document.getElementById('gallery-filter');
   const params = new URLSearchParams();
   if (!form) return params;
-  for (const name of ['album_id', 'status', 'min_memory', 'min_beauty', 'has_side', 'has_gps', 'type', 'date_from', 'date_to', 'analyzed_from', 'analyzed_to', 'sort', 'search']) {
+  for (const name of ['album_id', 'status', 'face_status', 'min_memory', 'min_beauty', 'has_side', 'has_gps', 'type', 'date_from', 'date_to', 'analyzed_from', 'analyzed_to', 'sort', 'search']) {
     const v = fv(form, name);
     if (v) params.set(name, v);
   }
@@ -1327,6 +1415,9 @@ function photoCardHtml(it) {
   const hasBeauty = it.beauty_score !== null && it.beauty_score !== undefined;
   const scoreHtml = `${hasScore ? `<span class="score memory">回忆 ${fmtNum(it.memory_score)}</span>` : ''}${hasBeauty ? `<span class="score beauty">美观 ${fmtNum(it.beauty_score)}</span>` : ''}`;
   const statusHtml = it.status === 'analyzed' ? '' : photoStatusBadge(it.status);
+  const faceHtml = it.face_count
+    ? `<span class="badge blue">人脸 ${it.face_count}</span>`
+    : (it.face_status === 'failed' ? '<span class="badge err">人脸失败</span>' : '');
   return `<div class="photo-card" data-action="photo-open" data-id="${it.id}">
     <div class="photo-thumb">
       <img loading="lazy" src="/api/photos/${it.id}/thumbnail?w=480" alt="${esc(it.filename)}" onerror="this.style.display='none'">
@@ -1336,7 +1427,7 @@ function photoCardHtml(it) {
     <div class="photo-body">
       <div class="photo-side ${it.side_caption ? '' : 'empty-side'}">${esc(it.side_caption || '暂无一句话文案')}</div>
       <div class="photo-caption">${esc(truncate(it.caption || '', 80) || '暂无描述')}</div>
-      <div class="photo-meta muted small">${esc(it.album_name)} · ${esc(it.filename)}${it.exif_city ? ' · ' + esc(it.exif_city) : ''}</div>
+      <div class="photo-meta muted small">${esc(it.album_name)} · ${esc(it.filename)}${it.exif_city ? ' · ' + esc(it.exif_city) : ''} ${faceHtml}</div>
     </div>
   </div>`;
 }
@@ -1368,6 +1459,14 @@ async function openPhotoModal(id) {
     return;
   }
   const p = d.photo;
+  const faceRows = d.faces || [];
+  const faceChips = faceRows.map((f) => {
+    const tags = (f.person_tags || []).slice(0, 3).map((t) => `<span class="tag">${esc(t)}</span>`).join('');
+    if (f.person_id) {
+      return `<span class="face-chip" data-action="person-open" data-id="${f.person_id}" title="打开人物"><img src="/api/faces/${f.id}/thumb" alt=""><span>${esc(f.person_name || `未命名人物 #${f.person_id}`)}</span>${tags}</span>`;
+    }
+    return `<span class="face-chip unassigned"><img src="/api/faces/${f.id}/thumb" alt=""><span>未分组</span></span>`;
+  }).join('');
   const html = `<div class="detail-layout">
     <div class="detail-image"><img src="/api/photos/${p.id}/image" alt="${esc(p.filename)}"></div>
     <div class="detail-form">
@@ -1385,6 +1484,11 @@ async function openPhotoModal(id) {
         <button class="btn primary" id="photo-save">保存修改</button>
         <button class="btn" id="photo-reanalyze">重新分析</button>
         <button class="btn danger" id="photo-delete">删除记录</button>
+      </div>
+      <div class="face-section">
+        <h4>人脸 ${faceStatusBadge(p.face_status)} <button class="btn small" id="photo-face-redetect">重新识别人脸</button></h4>
+        ${faceRows.length ? `<div class="face-chip-row">${faceChips}</div>` : '<div class="small muted">未检测到人脸；可点击“重新识别人脸”让后台重试。</div>'}
+        ${p.face_error ? `<div class="small muted" style="margin-top:6px">最近人脸错误：${esc(p.face_error)}</div>` : ''}
       </div>
       <div class="small muted">分析模型：${esc(p.model_used || '—')} · 旁白模型：${esc(p.side_model_used || '—')} · 分析时间：${fmtDate(p.analyzed_at)}${p.edited_at ? ' · 手工修改：' + fmtDate(p.edited_at) : ''}${p.cost_seconds !== null && p.cost_seconds !== undefined ? ' · 耗时 ' + fmtNum(p.cost_seconds, 2) + 's' : ''}</div>
       ${p.error ? `<div class="alert err">${esc(p.error)}</div>` : ''}
@@ -1428,6 +1532,18 @@ async function openPhotoModal(id) {
           loadGallery();
         } catch (e) { toast(e.message, 'err'); }
       });
+      overlay.querySelector('#photo-face-redetect').addEventListener('click', async () => {
+        const ok = await confirmDialog('重新检测这张照片的人脸？会清除这张照片当前的人脸归属（人物姓名、标签、关系不会删除），识别在后台进行。', {
+          title: '重新识别人脸', okText: '重新识别', danger: false,
+        });
+        if (!ok) return;
+        try {
+          await api(`/api/photos/${id}/face`, { method: 'POST' });
+          toast('已加入人脸识别队列');
+          closeModal();
+          loadGallery();
+        } catch (e) { toast(e.message, 'err'); }
+      });
       overlay.querySelector('#photo-reanalyze').addEventListener('click', async () => {
         const ok = await confirmDialog('重新分析这张照片？会调用模型并覆盖当前的描述、评分与文案。', {
           title: '重新分析', okText: '重新分析', danger: false,
@@ -1450,6 +1566,399 @@ async function openPhotoModal(id) {
           closeModal();
           loadGallery();
         } catch (e) { toast(e.message, 'err'); }
+      });
+    },
+  });
+}
+
+/* =========================================================================
+ * 人脸管理
+ * ========================================================================= */
+
+function personLabel(p) {
+  if (p && p.name) return p.name;
+  return `未命名人物${p && p.id ? ' #' + p.id : ''}`;
+}
+
+function personCardHtml(p) {
+  const cover = p.cover_face_id
+    ? `<img src="/api/faces/${p.cover_face_id}/thumb" alt="" loading="lazy" onerror="this.style.display='none'">`
+    : '';
+  const tags = (p.tags || []).slice(0, 4).map((t) => `<span class="tag">${esc(t)}</span>`).join('');
+  return `<div class="person-card" data-action="person-open" data-id="${p.id}">
+    <div class="person-cover">${cover || '<span>?</span>'}</div>
+    <div class="person-info">
+      <div class="person-name">${esc(personLabel(p))}</div>
+      ${tags ? `<div class="tag-list">${tags}</div>` : ''}
+      <div class="person-meta">${p.face_count || 0} 张人脸 · ${p.relation_count || 0} 个关系</div>
+    </div>
+  </div>`;
+}
+
+function unassignedFaceTileHtml(f) {
+  return `<div class="face-tile">
+    <label class="face-check"><input type="checkbox" value="${f.id}"></label>
+    <img class="face-thumb" loading="lazy" src="/api/faces/${f.id}/thumb" alt="${esc(f.filename || '')}" data-action="photo-open" data-id="${f.photo_id}">
+    <div class="face-tile-meta">${esc(f.filename || `#${f.photo_id}`)}</div>
+  </div>`;
+}
+
+function selectedUnassignedFaceIds() {
+  return $$('.face-check input:checked').map((el) => Number(el.value)).filter((n) => Number.isFinite(n));
+}
+
+async function renderFaces(silent = false) {
+  clearTimers();
+  if (!silent) contentEl().innerHTML = '<div class="loading">加载人脸数据…</div>';
+  try {
+    const [fsd, pd, ufd] = await Promise.all([
+      api('/api/faces/status'),
+      api('/api/persons'),
+      api('/api/faces?limit=120'),
+    ]);
+    state.faceStatus = fsd.face || {};
+    state.faceSettings = fsd.settings || {};
+    state.persons = pd.persons || [];
+    state.unassignedFaces = ufd.faces || [];
+    state.unassignedTotal = ufd.total || 0;
+    const f = state.faceStatus;
+    const c = f.counts || {};
+    const fs = state.faceSettings;
+    const enabled = !!fs.enabled;
+    const stateMap = {
+      disabled: '未启用', idle: '空闲', loading: '下载/加载模型…', processing: '识别中',
+      paused: '已暂停（资源保护）', error: '出错',
+    };
+    const stateLabel = !enabled ? '未启用' : (stateMap[f.state] || f.state || '未知');
+    const progressPct = c.photos ? Math.min(100, Math.round(((c.face_done || 0) / c.photos) * 100)) : 0;
+    const res = f.resource || {};
+    contentEl().innerHTML = `
+      <div class="card face-status-panel">
+        <div class="card-head"><h3>本地人脸识别</h3><div class="form-row">
+          <button class="btn small" data-action="faces-refresh">刷新</button>
+          <a class="btn small" href="#/prompts">识别设置</a>
+        </div></div>
+        ${!enabled ? '<div class="alert warn">人脸识别未启用。到“打分与文案 → 本地人脸识别”开启后，后台会以低资源模式自动识别；本页仍可查看已有数据或执行聚合/重新匹配。</div>' : ''}
+        ${enabled && f.state === 'paused' ? `<div class="alert warn">已自动暂停：${esc(f.guard_reason || '系统资源占用超过阈值')}。资源恢复后会自动继续。</div>` : ''}
+        ${enabled && f.state === 'error' ? `<div class="alert err">人脸模型/任务出错：${esc(f.last_error || '未知错误')}</div>` : ''}
+        ${f.current_photo
+          ? `<div class="hint">当前处理：${esc(f.current_photo.filename || ('#' + f.current_photo.id))} · 状态：${esc(stateLabel)}</div>`
+          : `<div class="hint">后台状态：${esc(stateLabel)}${f.engine_loaded ? ' · 模型已加载' : ''}${f.engine === 'mock' ? ' · 测试引擎' : ''}</div>`}
+        <div class="progress"><div class="progress-bar" style="width:${progressPct}%"></div></div>
+        <div class="face-stats">
+          <div class="face-stat"><div class="k">照片</div><div class="v">${c.photos || 0}</div></div>
+          <div class="face-stat"><div class="k">已识别照片</div><div class="v green">${c.face_done || 0}</div></div>
+          <div class="face-stat"><div class="k">待识别</div><div class="v blue">${c.face_pending || 0}</div></div>
+          <div class="face-stat"><div class="k">识别失败</div><div class="v red">${c.face_failed || 0}</div></div>
+          <div class="face-stat"><div class="k">人物</div><div class="v accent">${c.persons || 0}</div></div>
+          <div class="face-stat"><div class="k">人脸 / 未分组</div><div class="v">${c.faces || 0} / ${c.unassigned_faces || 0}</div></div>
+        </div>
+        <div class="face-actions">
+          <button class="btn small primary" data-action="faces-redetect-open">重新识别人脸</button>
+          <button class="btn small" data-action="faces-rematch">重新匹配</button>
+          <button class="btn small" data-action="faces-cluster">自动聚合</button>
+          <span class="face-mini-hint">${res.cpu_percent !== undefined ? `最近采样：CPU ${res.cpu_percent}% · 内存 ${res.memory_percent}% · 可用 ${fmtBytes((res.available_mb || 0) * 1048576)}` : ''}${fs.resource_guard_enabled ? ` · 保护阈值 ${fs.cpu_threshold_percent}% / ${fs.memory_threshold_percent}%` : ' · 资源保护已关闭'}</span>
+        </div>
+      </div>
+      <div class="face-layout">
+        <div class="card">
+          <div class="card-head"><h3>人物 <span class="muted small">${state.persons.length}</span></h3></div>
+          <div class="face-actions"><span class="face-mini-hint">点击人物查看/编辑姓名、标签、关系和人脸；“自动聚合”会为未分组人脸创建新人物。</span></div>
+          ${state.persons.length ? `<div class="person-grid">${state.persons.map(personCardHtml).join('')}</div>` : '<div class="empty">还没有人物。识别出人脸后，点击“自动聚合”把未分组人脸聚成人物，再点人物起名。</div>'}
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>未分组人脸 <span class="muted small">${state.unassignedTotal}</span></h3></div>
+          ${state.unassignedFaces.length ? `
+            <div class="face-actions">
+              <label class="face-select-all"><input type="checkbox" id="faces-select-all"> 全选</label>
+              <button class="btn small" data-action="faces-new-person">合并为新人物</button>
+              <button class="btn small" data-action="faces-assign-person">指定到人物</button>
+            </div>
+            <div class="face-grid">${state.unassignedFaces.map(unassignedFaceTileHtml).join('')}</div>
+            ${state.unassignedTotal > state.unassignedFaces.length ? `<div class="hint">仅显示前 ${state.unassignedFaces.length} 张，共 ${state.unassignedTotal} 张。</div>` : ''}
+          ` : '<div class="empty">没有未分组的人脸</div>'}
+        </div>
+      </div>`;
+    const selectAll = document.getElementById('faces-select-all');
+    if (selectAll) selectAll.addEventListener('change', () => {
+      $$('.face-check input').forEach((el) => { el.checked = selectAll.checked; });
+    });
+    if (enabled && (['loading', 'processing', 'paused'].includes(f.state) || (c.face_pending || 0) > 0)) {
+      state.pollTimer = setInterval(() => {
+        if (state.page !== 'faces') return;
+        if ((document.getElementById('modal-root') || {}).children?.length) return;
+        if (document.querySelectorAll('.face-check input:checked').length) return;
+        renderFaces(true);
+      }, 5000);
+    }
+  } catch (e) {
+    contentEl().innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+  }
+}
+
+actions['faces-refresh'] = () => renderFaces();
+
+actions['faces-cluster'] = async () => {
+  const ok = await confirmDialog('将未分组人脸先匹配到现有人物，再把剩余相似人脸聚合为新人物。确认继续？', { title: '自动聚合', okText: '开始聚合' });
+  if (!ok) return;
+  try {
+    const r = await api('/api/faces/cluster', { method: 'POST', body: {} });
+    const res = r.result || {};
+    toast(`匹配已有 ${res.matched || 0} 张，新建 ${res.created_persons || 0} 个人物，聚入 ${res.faces || 0} 张`);
+    renderFaces();
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+actions['faces-rematch'] = async () => {
+  try {
+    const r = await api('/api/faces/rematch', { method: 'POST', body: {} });
+    toast(`已重新匹配 ${r.matched || 0} 张未分组人脸`);
+    renderFaces();
+  } catch (e) { toast(e.message, 'err'); }
+};
+
+function openFaceRedetectModal() {
+  const html = `<form id="face-redetect-form" class="form-grid">
+    <div class="wide small muted">重新识别会删除照片当前的人脸记录后重新检测；人物姓名、标签、关系会保留，但需要重新聚合。人脸识别未启用时只会重置状态。</div>
+    <label class="wide"><select name="scope">
+      <option value="failed">只重新识别失败的照片</option>
+      <option value="all">重新识别全部照片（清空现有人脸分组，慎重）</option>
+    </select></label>
+    <div class="form-actions"><button class="btn" type="button" data-modal-close>取消</button><button class="btn primary" type="submit">开始重新识别</button></div>
+  </form>`;
+  openModal('重新识别人脸', html, {
+    onMount: (overlay) => {
+      const form = overlay.querySelector('#face-redetect-form');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const scope = fv(form, 'scope');
+        if (scope === 'all') {
+          const ok = await confirmDialog('重新识别全部照片会清空当前所有人脸记录与分组（人物姓名/标签/关系保留），之后需要重新聚合。确认继续？', {
+            title: '重新识别全部照片', okText: '继续', danger: true,
+          });
+          if (!ok) return;
+        }
+        try {
+          const r = await api('/api/faces/redetect', { method: 'POST', body: { scope } });
+          toast(`已重置 ${r.reset || 0} 张照片，等待后台识别`);
+          closeModal();
+          renderFaces();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    },
+  });
+}
+actions['faces-redetect-open'] = () => openFaceRedetectModal();
+
+function faceNewPersonModal() {
+  const ids = selectedUnassignedFaceIds();
+  if (!ids.length) { toast('请先勾选未分组人脸', 'err'); return; }
+  const html = `<form id="face-new-person-form" class="form-grid">
+    <div class="wide small muted">已选择 ${ids.length} 张人脸</div>
+    <label>姓名（可选，之后也能改）<input name="name" placeholder="例如：小雨"></label>
+    <label>标签（逗号分隔）<input name="tags" placeholder="例如：宝宝, 女儿"></label>
+    <div class="form-actions"><button class="btn" type="button" data-modal-close>取消</button><button class="btn primary" type="submit">创建人物</button></div>
+  </form>`;
+  openModal('合并为新人物', html, {
+    onMount: (overlay) => {
+      const form = overlay.querySelector('#face-new-person-form');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/persons', { method: 'POST', body: {
+            face_ids: ids, name: fv(form, 'name').trim(), tags: parseTags(fv(form, 'tags')),
+          } });
+          toast('已创建人物');
+          closeModal();
+          renderFaces();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    },
+  });
+}
+actions['faces-new-person'] = () => faceNewPersonModal();
+
+function faceAssignPersonModal() {
+  const ids = selectedUnassignedFaceIds();
+  if (!ids.length) { toast('请先勾选未分组人脸', 'err'); return; }
+  if (!state.persons.length) { toast('还没有人物，请先创建人物', 'err'); return; }
+  const options = state.persons.map((p) => `<option value="${p.id}">${esc(personLabel(p))}（${p.face_count || 0} 张脸）</option>`).join('');
+  const html = `<form id="face-assign-form" class="form-grid">
+    <div class="wide small muted">已选择 ${ids.length} 张人脸</div>
+    <label class="wide">指定到人物<select name="person_id">${options}</select></label>
+    <div class="form-actions"><button class="btn" type="button" data-modal-close>取消</button><button class="btn primary" type="submit">指定</button></div>
+  </form>`;
+  openModal('指定到人物', html, {
+    onMount: (overlay) => {
+      const form = overlay.querySelector('#face-assign-form');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/faces/assign', { method: 'POST', body: { face_ids: ids, person_id: Number(fv(form, 'person_id')) } });
+          toast('已指定人物');
+          closeModal();
+          renderFaces();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    },
+  });
+}
+actions['faces-assign-person'] = () => faceAssignPersonModal();
+
+actions['person-open'] = (el) => openPersonModal(Number(el.dataset.id));
+
+function personFaceTileHtml(f) {
+  return `<div class="face-tile">
+    <label class="face-check"><input type="checkbox" class="person-face-check" value="${f.id}"></label>
+    <img class="face-thumb" loading="lazy" src="/api/faces/${f.id}/thumb" alt="" data-action="photo-open" data-id="${f.photo_id}">
+    <div class="face-tile-meta"><button class="btn small" data-cover-face="${f.id}" type="button">设为封面</button></div>
+  </div>`;
+}
+
+async function openPersonModal(pid) {
+  let d;
+  let allPersons = [];
+  try {
+    const [pd, ps] = await Promise.all([api(`/api/persons/${pid}`), api('/api/persons')]);
+    d = pd;
+    allPersons = ps.persons || [];
+  } catch (e) { toast(e.message, 'err'); return; }
+  const person = d.person;
+  const others = allPersons.filter((p) => Number(p.id) !== Number(pid));
+  const faceCount = (person.faces || []).length;
+  const relations = (person.relations || []).map((r) => {
+    const thisName = person.name || `未命名人物 #${person.id}`;
+    const otherName = r.other_name || `未命名人物${r.other_id ? ' #' + r.other_id : ''}`;
+    const text = r.direction === 'out'
+      ? `${esc(thisName)} 是 ${esc(otherName)} 的 ${esc(r.relation)}`
+      : `${esc(otherName)} 是 ${esc(thisName)} 的 ${esc(r.relation)}`;
+    return `<div class="relation-row"><span>${text}${r.note ? ` <span class="muted small">（${esc(r.note)}）</span>` : ''}</span><button class="btn small danger relation-del" type="button" data-id="${r.id}">删除</button></div>`;
+  }).join('');
+  const relOptions = others.map((p) => `<option value="${p.id}">${esc(personLabel(p))}</option>`).join('');
+  const mergeOptions = others.map((p) => `<option value="${p.id}">${esc(personLabel(p))}</option>`).join('');
+  const cover = person.cover_face_id
+    ? `<img src="/api/faces/${person.cover_face_id}/thumb" alt="" onerror="this.style.display='none'">`
+    : '<span>?</span>';
+  const html = `<div class="person-detail-grid">
+    <div>
+      <div class="person-cover-big">${cover}</div>
+      <div class="small muted" style="margin-top:8px;line-height:1.7">${faceCount} 张人脸<br>人物 #${person.id}</div>
+    </div>
+    <form id="person-form" class="form-grid">
+      <label>姓名<input name="name" value="${esc(person.name || '')}" placeholder="给人物起名"></label>
+      <label>标签（逗号分隔）<input name="tags" value="${esc((person.tags || []).join(', '))}" placeholder="宝宝, 女儿"></label>
+      <label class="wide">备注<input name="note" value="${esc(person.note || '')}"></label>
+      <div class="form-actions"><button class="btn primary" type="submit">保存人物资料</button><button class="btn danger" id="person-delete" type="button">删除人物</button></div>
+    </form>
+  </div>
+  <div class="face-section">
+    <h4>人物关系</h4>
+    ${relations || '<div class="small muted">还没有人物关系。可以在下面添加，例如“父亲”“女儿”“配偶”。</div>'}
+    ${others.length ? `<form id="relation-form" class="form-grid" style="margin-top:10px">
+      <label>关系对象<select name="related_person_id">${relOptions}</select></label>
+      <label>关系（如 父亲 / 女儿 / 配偶）<input name="relation" placeholder="关系"></label>
+      <label class="wide">备注（可选）<input name="note"></label>
+      <div class="form-actions"><button class="btn small" type="submit">添加关系</button></div>
+    </form>` : ''}
+  </div>
+  <div class="face-section">
+    <h4>人脸 ${faceCount} <button class="btn small" id="person-faces-remove" type="button">移出所选人脸</button></h4>
+    ${faceCount ? `<div class="face-grid">${person.faces.map(personFaceTileHtml).join('')}</div>` : '<div class="small muted">这个人物还没有人脸。</div>'}
+  </div>
+  ${others.length ? `<div class="face-section">
+    <h4>合并人物</h4>
+    <form id="merge-person-form" class="form-row">
+      <span class="small muted">把当前人物合并到：</span>
+      <select name="target_id" style="min-width:180px">${mergeOptions}</select>
+      <button class="btn small" type="submit">合并</button>
+    </form>
+    <div class="hint">合并后当前人物的姓名/标签/关系会按规则合并到目标人物，当前人物会被删除。</div>
+  </div>` : ''}`;
+  openModal(`人物详情 · ${personLabel(person)}`, html, {
+    size: 'wide',
+    onMount: (overlay) => {
+      const form = overlay.querySelector('#person-form');
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await api(`/api/persons/${pid}`, { method: 'PATCH', body: {
+            name: fv(form, 'name').trim(), tags: parseTags(fv(form, 'tags')), note: fv(form, 'note').trim(),
+          } });
+          toast('人物资料已保存');
+          openPersonModal(pid);
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      overlay.querySelector('#person-delete').addEventListener('click', async () => {
+        const ok = await confirmDialog('删除这个人物？其下的人脸会变成未分组，照片记录不会删除。', {
+          title: '删除人物', okText: '删除', danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api(`/api/persons/${pid}`, { method: 'DELETE' });
+          toast('人物已删除');
+          closeModal();
+          renderFaces();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      const relForm = overlay.querySelector('#relation-form');
+      if (relForm) relForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/person-relations', { method: 'POST', body: {
+            person_id: pid,
+            related_person_id: Number(fv(relForm, 'related_person_id')),
+            relation: fv(relForm, 'relation').trim(),
+            note: fv(relForm, 'note').trim(),
+          } });
+          toast('关系已添加');
+          openPersonModal(pid);
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      overlay.querySelectorAll('.relation-del').forEach((btn) => btn.addEventListener('click', async () => {
+        const ok = await confirmDialog('删除这条人物关系？', { title: '删除关系', okText: '删除', danger: true });
+        if (!ok) return;
+        try {
+          await api(`/api/person-relations/${btn.dataset.id}`, { method: 'DELETE' });
+          toast('关系已删除');
+          openPersonModal(pid);
+        } catch (err) { toast(err.message, 'err'); }
+      }));
+      overlay.querySelectorAll('[data-cover-face]').forEach((btn) => btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/persons/${pid}`, { method: 'PATCH', body: { cover_face_id: Number(btn.dataset.coverFace) } });
+          toast('封面已更新');
+          openPersonModal(pid);
+        } catch (err) { toast(err.message, 'err'); }
+      }));
+      const removeBtn = overlay.querySelector('#person-faces-remove');
+      if (removeBtn) removeBtn.addEventListener('click', async () => {
+        const ids = $$('.person-face-check:checked', overlay).map((el) => Number(el.value));
+        if (!ids.length) { toast('请先勾选要移出的人脸', 'err'); return; }
+        const ok = await confirmDialog(`把所选 ${ids.length} 张人脸移出这个人物？它们会变为未分组。`, {
+          title: '移出人脸', okText: '移出', danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api('/api/faces/unassign', { method: 'POST', body: { face_ids: ids } });
+          toast('已移出');
+          openPersonModal(pid);
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      const mergeForm = overlay.querySelector('#merge-person-form');
+      if (mergeForm) mergeForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const targetId = Number(fv(mergeForm, 'target_id'));
+        if (!targetId) return;
+        const ok = await confirmDialog('确认把当前人物合并到所选人物？当前人物的数据会被并过去并删除。', {
+          title: '合并人物', okText: '合并', danger: true,
+        });
+        if (!ok) return;
+        try {
+          await api('/api/persons/merge', { method: 'POST', body: { source_id: pid, target_id: targetId } });
+          toast('人物已合并');
+          closeModal();
+          renderFaces();
+        } catch (err) { toast(err.message, 'err'); }
       });
     },
   });
@@ -1553,6 +2062,7 @@ const routes = {
   prompts: { title: '打分与文案', sub: '打分标准、一句话标准与各项参数', render: renderPrompts },
   tasks: { title: '任务与调度', sub: '全量 / 增量分析、队列与定时任务', render: renderTasks },
   gallery: { title: '照片图库', sub: '查看已打分与已写文案的照片', render: renderGallery },
+  faces: { title: '人脸管理', sub: '本地人脸识别、人物聚合、标签与关系', render: renderFaces },
   database: { title: '数据库与系统', sub: '连接检测、运行环境与数据统计', render: renderDatabase },
   logs: { title: '日志', sub: '应用运行日志', render: renderLogs },
 };

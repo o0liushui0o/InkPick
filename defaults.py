@@ -56,6 +56,25 @@ DEFAULT_SETTINGS: dict = {
         "last_incremental_at": None,
         "last_daily_full_date": None,
     },
+    "face": {
+        "enabled": False,
+        "require_before_analysis": False,
+        "model_pack": "buffalo_l",
+        "match_threshold": 0.42,
+        "cluster_threshold": 0.38,
+        "det_size": 640,
+        "det_score_threshold": 0.5,
+        "min_face_size_px": 32,
+        "max_faces_per_photo": 20,
+        "image_max_edge": 2560,
+        "threads": 1,
+        "max_attempts": 2,
+        "resource_guard_enabled": True,
+        "guard_resume_seconds": 30,
+        "cpu_threshold_percent": 80.0,
+        "memory_threshold_percent": 85.0,
+        "min_free_memory_mb": 256,
+    },
     "prompts": _load_prompts(),
     "general": {
         "app_title": "InkPick · 墨选",
@@ -93,7 +112,45 @@ NUMERIC_BOUNDS = {
     "city_max_distance_km": (1.0, 5000.0),
     "city_grid_deg": (0.05, 30.0),
     "incremental_interval_minutes": (1, 60 * 24 * 30),
+    # 人脸识别
+    "match_threshold": (0.1, 0.95),
+    "cluster_threshold": (0.1, 0.95),
+    "det_size": (320, 1280),
+    "det_score_threshold": (0.1, 0.95),
+    "min_face_size_px": (8, 512),
+    "max_faces_per_photo": (1, 100),
+    "image_max_edge": (0, 20000),
+    "threads": (1, 4),
+    "guard_resume_seconds": (1, 3600),
+    "cpu_threshold_percent": (1.0, 100.0),
+    "memory_threshold_percent": (1.0, 100.0),
+    "min_free_memory_mb": (0, 1_000_000),
 }
+
+# 人脸模型包（首次启用时会下载到 /data/models/insightface，需联网）
+FACE_MODEL_PACKS = [
+    {
+        "key": "buffalo_sc",
+        "label": "buffalo_sc · 极轻量",
+        "note": "模型包约 14MB，下载和内存占用最小；精度最低，适合极低配 NAS 或先试用",
+    },
+    {
+        "key": "buffalo_s",
+        "label": "buffalo_s · 轻量",
+        "note": "模型包约 122MB，速度较快；跨年龄识别相对弱一些",
+    },
+    {
+        "key": "buffalo_l",
+        "label": "buffalo_l · 均衡（推荐）",
+        "note": "模型包约 275MB，SCRFD + ResNet50，速度与精度均衡；适合大多数家庭相册",
+    },
+    {
+        "key": "antelopev2",
+        "label": "antelopev2 · 高精度",
+        "note": "模型包约 344MB，SCRFD + ResNet100，更慢、更占内存；宝宝跨年龄变化大时可尝试",
+    },
+]
+VALID_FACE_MODEL_PACKS = {p["key"] for p in FACE_MODEL_PACKS}
 
 # 内置服务商：只提供默认 API 地址和一个默认模型，用户可在控制台修改；
 # 不再内置大量模型列表，避免模型升级/下线导致配置过时。

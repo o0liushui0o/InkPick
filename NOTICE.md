@@ -25,11 +25,20 @@ InkPick（墨选）是对开源项目 InkTime 照片分析部分的重构，使�
 - 许可证：[Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/)
 - 使用内容：`data/world_cities_zh.csv` 中的离线中文城市索引基于 GeoNames 数据制作（该文件复制自 InkTime 的 `data/` 目录）。
 
+## InsightFace（人脸识别）
+
+- 项目：**InsightFace**（<https://github.com/deepinsight/insightface>）
+- 使用内容：`insightface` Python 包（2.2）；本地人脸检测/识别使用 `buffalo_sc`、`buffalo_s`、`buffalo_l`、`antelopev2` 等模型包。
+- 代码许可证：**MIT License**（见上游项目 README 的 License 说明）。
+- **模型许可证**：上游 README 声明其训练数据及由此训练的模型（包括手动下载/自动下载的模型）**仅限非商业研究用途**；商业使用需向 InsightFace 取得授权（如 open-sourced face recognition models 的联系邮箱 `recognition-oss-pack@insightface.ai`，以官方最新说明为准）。本项目不随镜像分发这些模型，首次启用人脸识别时通过 InsightFace 从官方地址下载到数据卷 `/data/models/insightface`。请自行确认使用场景符合模型许可。
+- 说明：若需商业部署，请自行替换为获得商业授权的模型/服务，或取得 InsightFace 授权。
+
 ## 第三方运行时组件
 
 本项目运行时使用以下开源软件/镜像，它们遵循各自许可证，镜像构建时会从各自的软件源安装：
 
 - Flask、requests、Pillow、pillow-heif、psycopg2-binary、gunicorn、psutil
+- numpy、onnx、onnxruntime、opencv-python、scipy、scikit-image、insightface（见上）
 - exiftool（libimage-exiftool-perl）
 - PostgreSQL 16（`postgres:16-alpine` 镜像）
 - 前端为原生 HTML/CSS/JavaScript，无外部运行时依赖

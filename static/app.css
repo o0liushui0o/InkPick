@@ -364,6 +364,62 @@ details summary:hover { color: var(--accent); }
 .login-error { color: var(--red); font-size: 12.5px; margin-bottom: 10px; }
 .login-hint { color: var(--muted); font-size: 11.5px; margin-top: 16px; text-align: center; }
 
+.nav-sep { margin: 13px 10px 4px; font-size: 10.5px; letter-spacing: 0.1em; color: var(--muted); opacity: 0.72; user-select: none; }
+.nav-sep:first-of-type { margin-top: 8px; }
+
+/* ---------- 人脸管理 ---------- */
+.face-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin: 12px 0 4px; }
+.face-stat { background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 10px; padding: 9px 11px; min-width: 0; }
+.face-stat .k { color: var(--muted); font-size: 11.5px; }
+.face-stat .v { font-size: 20px; font-weight: 700; line-height: 1.35; margin-top: 2px; }
+.face-stat .v.accent { color: var(--accent); }
+.face-stat .v.green { color: var(--green); }
+.face-stat .v.blue { color: var(--blue); }
+.face-stat .v.red { color: var(--red); }
+.face-layout { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 16px; align-items: start; }
+.person-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.person-card { display: flex; gap: 10px; align-items: center; padding: 9px 10px; border: 1px solid var(--border-soft); border-radius: 11px; background: var(--panel); cursor: pointer; transition: border-color 0.15s, transform 0.15s; min-width: 0; }
+.person-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.person-cover { width: 56px; height: 56px; flex: 0 0 56px; border-radius: 14px; overflow: hidden; background: var(--panel-2); display: flex; align-items: center; justify-content: center; color: var(--muted); border: 1px solid var(--border-soft); }
+.person-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.person-info { min-width: 0; flex: 1; }
+.person-name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.person-meta { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.tag-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.tag { display: inline-block; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: var(--code-bg); color: var(--text-2); border: 1px solid var(--border-soft); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.face-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); gap: 8px; }
+.face-tile { position: relative; border: 1px solid var(--border-soft); border-radius: 10px; overflow: hidden; background: var(--panel-2); min-width: 0; }
+.face-tile .face-thumb { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; cursor: pointer; background: var(--panel-2); }
+.face-check { position: absolute; top: 5px; left: 5px; z-index: 2; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 7px; background: rgba(0, 0, 0, 0.45); }
+.face-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.face-tile-meta { padding: 3px 5px; color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.face-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.face-actions .grow { flex: 1; }
+.face-select-all { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+.face-select-all input { width: 15px; height: 15px; accent-color: var(--accent); }
+.face-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.face-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 3px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--panel-2); font-size: 12px; color: var(--text-2); }
+.face-chip img { width: 26px; height: 26px; border-radius: 6px; object-fit: cover; display: block; }
+.face-chip.unassigned { padding: 3px 8px; border-style: dashed; color: var(--muted); }
+.face-section { border-top: 1px solid var(--border-soft); margin-top: 12px; padding-top: 12px; }
+.face-section h4, .pic-section-title { margin: 0 0 8px; font-size: 13.5px; font-weight: 650; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.person-detail-grid { display: grid; grid-template-columns: 172px minmax(0, 1fr); gap: 16px; align-items: start; }
+.person-cover-big { width: 172px; height: 172px; border-radius: 18px; overflow: hidden; border: 1px solid var(--border-soft); background: var(--panel-2); display: flex; align-items: center; justify-content: center; color: var(--muted); }
+.person-cover-big img { width: 100%; height: 100%; object-fit: cover; }
+.relation-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.relation-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 9px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--panel-2); font-size: 12.5px; }
+.face-status-panel .progress { margin: 10px 0 6px; }
+.face-mini-hint { color: var(--muted); font-size: 12px; line-height: 1.8; }
+@media (max-width: 1100px) {
+  .face-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .face-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 700px) {
+  .face-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .person-detail-grid { grid-template-columns: 1fr; }
+  .person-cover-big { width: 132px; height: 132px; }
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 1180px) {
   .stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -376,6 +432,7 @@ details summary:hover { color: var(--accent); }
   .brand { padding-bottom: 8px; }
   .nav { flex-direction: row; overflow-x: auto; flex-wrap: nowrap; padding-bottom: 4px; }
   .nav-item { white-space: nowrap; padding: 7px 10px; }
+  .nav-sep { display: none; }
   .grid-2, .grid-3, .detail-layout { grid-template-columns: 1fr; }
   .form-grid { grid-template-columns: 1fr; }
   .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

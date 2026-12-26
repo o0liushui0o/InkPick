@@ -1,6 +1,6 @@
 # InkPick · 墨选
 
-把 [InkTime](https://github.com/dai-hongtao/InkTime) 的「照片分析」部分重构为独立的 Docker 应用：多相册挂载、Web 控制台、AI 模型渠道管理、打分/文案提示词在线修改、全量与增量分析任务、定时调度、图库查看与编辑、数据库连通性检测。
+把 [InkTime](https://github.com/dai-hongtao/InkTime) 的「照片分析」部分重构为独立的 Docker 应用：多相册挂载、Web 控制台、AI 模型渠道管理、打分/文案提示词在线修改、全量与增量分析任务、定时调度、图库查看与编辑、可选本地人脸识别与人物管理、数据库连通性检测。
 
 - 仓库：<https://github.com/o0liushui0o/InkPick>
 - 应用名：**InkPick**，中文名：**墨选**
@@ -26,6 +26,7 @@
 | 调度 | 定时增量（周期分钟）、每日定时全量（HH:MM）；上次/下次时间显示；有任务运行时不会重复入队 |
 | 图库 | 缩略图网格、筛选（相册/状态/最低回忆分/最低美观分/有无一句话/有无 GPS/类型/拍摄日期/分析日期/全文搜索）、排序、分页、导出 CSV；点击查看大图与全部信息（描述、一句话、理由、EXIF、原始模型返回 JSON） |
 | 图库编辑 | 直接修改 caption、side_caption、reason、type、memory_score、beauty_score；单张重新分析；删除记录（不删原图） |
+| 人脸识别 | 可选开启（默认关闭）的本地 InsightFace 人脸检测/识别；后台单线程；CPU/内存超阈值自动暂停、恢复后继续；人脸自动聚合、合并、重新匹配/重新识别、标签、人物关系；得分时把人物姓名与标签注入提示词；完全本地 CPU，不上传人脸服务 |
 | 数据库与系统 | 连接状态、延迟、PostgreSQL 版本、库名、脱敏连接串、数据库大小、各表数量与占用空间；应用/Python/平台/CPU/内存/磁盘/运行时长/路径/后台调度状态；`/healthz` 健康检查 |
 | 日志 | 应用日志查看与下载（5MB 轮转保留 3 份）；任务日志在任务行内查看 |
 | 安全 | 可选控制台密码（`INKPICK_ADMIN_PASSWORD`）；相册路径默认限制在 `/albums` 内；所有相册只读挂载；图片仅通过已入库记录读取 |
@@ -38,7 +39,8 @@ InkPick/
 ├── analyzer.py             # 取图/EXIF/城市/模型调用/相册扫描/单张分析
 ├── jobs.py                 # 任务队列 + 调度器
 ├── db.py                   # PostgreSQL 连接、建表、设置读写
-├── defaults.py             # 默认设置、提示词、内置服务商与关闭思考参数
+├── defaults.py             # 默认设置（含人脸）、提示词、内置服务商与关闭思考参数
+├── faces.py                # 本地人脸识别引擎、资源保护、后台识别人脸、人物/标签/关系
 ├── config.py               # 环境变量
 ├── data/
 │   ├── default_prompts.json    # 从原项目精确提取的提示词
@@ -55,8 +57,9 @@ InkPick/
 ├── docker-entrypoint.sh
 ├── .github/workflows/docker-publish.yml   # GitHub Actions 自动构建并推送 GHCR
 ├── .env.example
+├── CHANGELOG.md                # 版本变更记录
 ├── LICENSE                     # MIT（含 InkTime 原版权声明）
-├── NOTICE.md                   # 上游项目与 GeoNames 致谢声明
+├── NOTICE.md                   # 上游项目/数据源/人脸模型致谢与许可声明
 └── requirements.txt
 ```
 
@@ -102,7 +105,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.1.0"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.2.0"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -142,7 +145,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.1.0`、`1.1` 等（推送 `v1.1.0` 标签时生成）。
+- 版本标签：`1.2.0`、`1.2` 等（推送 `v1.2.0` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -156,7 +159,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.2.0 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
@@ -207,10 +210,23 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
 
 少数模型强制开启思考且不支持关闭（例如智谱 GLM-5.3/5.4 系列），使用这些模型时应换用支持关闭思考的型号；本应用的默认模型均选用非思考或可关闭思考的模型。
 
+### 人脸管理
+- 默认关闭，在“打分与文案 → 本地人脸识别”中开启；开启后后台自动处理 `face_status` 为 pending 的新增/变更照片，不占用分析任务队列
+- 顶部状态面板：后台状态（未启用/空闲/加载模型/识别中/资源暂停/出错）、进度、照片数/已识别/待识别/失败、人物数、人脸数、未分组数、最近 CPU/内存/可用内存采样
+- **人物**：卡片列表（封面、姓名、标签、人脸数、关系数）；点击打开人物详情，可修改姓名、标签、备注、封面、删除人物
+- **人物关系**：在人物详情中为两个人添加/删除关系（带方向和备注，存入数据库）
+- **未分组人脸**：缩略图网格；可勾选后“合并为新人物”“指定到人物”，或一键“自动聚合”（先匹配现有人物，再把剩余相似人脸聚成新人物）
+- **重新识别**：顶部“重新识别人脸”可重新识别失败照片或全部照片（全部会清空人脸分组后重检，人物姓名/标签/关系保留）；照片详情中可对单张重新识别人脸；另有“重新匹配”只重跑未分组人脸的身份匹配
+- **人脸页面状态**：`face_status`（待识别 / 识别中 / 已识别 / 失败）与 `face_count`；图库可按人脸状态筛选，照片详情展示人脸缩略图、人物姓名与标签
+- **资源保护**：默认开启。系统 CPU 占用、内存占用、可用内存任一项超过阈值时人脸后台自动暂停（页面显示原因），资源恢复后继续；单线程推理，可通过设置调整线程数/模型包
+- **宝宝跨年龄**：识别时按已有人脸的最大相似度匹配（不是只看一个平均脸）；可调低匹配/聚合阈值，使用“自动聚合 + 手动合并”纠正；`antelopev2` 精度更高也更慢更占内存
+- 隐私：人脸识别完全在本机 CPU 上执行，照片不会上传到外部人脸服务
+
 ### 打分与文案
 - **打分标准提示词**：`scoring_system`（要求模型输出 JSON：`caption` / `type` / `memory_score` / `beauty_score` / `reason`）与 `scoring_user`；内置内容与原项目 `call_vlm()` 完全一致
 - **一句话文案标准提示词**：`side_system` 与 `side_user`；内置内容与原项目 `generate_side_caption()` 完全一致
 - **分析参数**：并发、单次上限、超时、冷却、缩放长边、JPEG 质量、温度、文案 tokens、启用文案、失败重试、最大尝试次数
+- **本地人脸识别设置**：启用开关、仅对已人脸识别照片打分、模型包（buffalo_sc / buffalo_s / buffalo_l / antelopev2）、匹配/聚合阈值、检测尺寸/置信度/最小人脸/单图最多人脸/缩放长边/线程数/失败最大尝试；可展开高级识别参数与资源保护（CPU/内存阈值、最少可用内存、暂停后重试间隔）
 - **打分规则参数**：异地加分、常驻地、半径、城市匹配距离与网格
 - **扫描设置**：扩展名、排除关键字、跳过截图、递归、清理已删除记录
 - 每个区块支持“保存”；提示词支持“填入内置默认”；所有数值有服务端范围校验
@@ -226,18 +242,19 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
   - 磁盘上已删除的文件：删除数据库记录（相册目录存在且扫描到至少一张图片时才会清理，防止挂载异常误删）
   - 增量任务处理 `pending` 与可重试的 `failed`（受 `retry_failed` / `max_attempts` 控制）；全量处理全部照片
   - 每张照片成功后立即写库；中途失败的照片保持 `failed`，不会阻塞其他照片
+  - 开启“仅对已人脸识别的照片打分”后，分析任务会等待对应照片人脸识别完成（后台资源保护暂停时任务显示“等待人脸识别”）；关闭时直接分析，仍会使用已有识别结果
 
 ### 照片图库
-- 筛选：相册、状态、最低回忆分、最低美观分、有无一句话文案、有无 GPS、类型、拍摄日期范围、分析日期范围、全文搜索
+- 筛选：相册、状态、人脸状态、最低回忆分、最低美观分、有无一句话文案、有无 GPS、类型、拍摄日期范围、分析日期范围、全文搜索（也会搜人物姓名/标签）
 - 排序：最近分析、回忆分/美观分升降序、拍摄日期升降序、文件名
 - 网格：缩略图（按需生成并缓存到 `/data/thumbnails`）、回忆分/美观分角标、一句话文案、描述摘要、相册/文件名/城市
-- 点击打开详情：原图、可编辑文字与分数、EXIF 摘要、EXIF 原始 JSON、模型原始 JSON；按钮：保存修改、重新分析、删除记录
+- 点击打开详情：原图、可编辑文字与分数、人脸状态与人物标签、EXIF 摘要、EXIF 原始 JSON、模型原始 JSON；按钮：保存修改、重新分析、重新识别人脸、删除记录
 - 导出当前筛选结果为 CSV（UTF-8 BOM，Excel 可直接打开）
 - 手工修改不会触发重新分析；重新分析会覆盖文字/分数并清除 `edited_at`
 
 ### 数据库与系统
 - 数据库连接状态、响应延迟、PostgreSQL 版本、库名、数据库大小、脱敏连接串
-- 各表数量：相册、照片（已分析/待分析/失败）、渠道（启用/总数）、任务、任务日志、设置
+- 各表数量：相册、照片（已分析/待分析/失败）、人物/人脸、渠道（启用/总数）、任务、任务日志、设置
 - 数据表与占用空间
 - 系统：应用版本、Python、平台、主机名、CPU、内存、`/data` 与相册盘剩余空间、运行时长、目录与日志路径
 - “重新检测”按钮
@@ -252,6 +269,11 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
 
 对每张待分析照片：
 
+0. **人脸识别（可选，默认关闭）**
+   - 开启后由独立后台线程 `faces.manager` 处理：新照片/文件变更时 `face_status='pending'`，识别完成保存人脸 bbox/embedding/缩略图到 `faces` 表
+   - 开启“仅对已人脸识别的照片打分”时，分析任务对 `face_status != 'done'` 的照片会等待（任务信息显示“等待人脸识别”）；资源保护暂停时会一起等待
+   - 识别结果按人物匹配：查询已有人脸的最大余弦相似度；未达到阈值的照片人脸进入“未分组”，可在人脸管理页自动聚合/手动合并
+   - 资源保护：在每张照片开始前检查整机 CPU、内存占比和可用内存；超过阈值时暂停人脸后台，等待 `guard_resume_seconds` 后继续
 1. **读图并预处理**（`analyzer.encode_image_to_b64`）
    - PIL 打开（支持 HEIC/HEIF，经 `pillow-heif`）
    - 按 EXIF 方向旋转
@@ -264,6 +286,7 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
    - 解析出 `exif_date`（YYYY-MM-DD）用于图库筛选
 3. **第 1 次 VLM 调用（打分与描述）**
    - 使用可编辑的 `prompts.scoring_system` / `prompts.scoring_user`
+   - 若照片已关联人物，会在 user 提示词末尾追加“已识别人物（姓名、标签）仅供参考”的上下文；没有识别结果时不追加
    - `temperature` 来自渠道或设置，`stream=false`
    - 解析 `choices[0].message.content`，容错去除 Markdown 代码围栏后 JSON 解析；解析失败按渠道失败处理并切换
    - 取 `caption` / `type` / `memory_score` / `beauty_score` / `reason`；分数限制在 0–100
@@ -275,16 +298,19 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
    - GPS 距常驻地超过 `home_radius_km`：`memory_score += travel_bonus`（封顶 100）
 6. **写入 `photos` 表**（PostgreSQL，每张成功即提交），失败更新 `status='failed'`、`attempts+1`、`error`
 
-与原项目差异：数据库改为 PostgreSQL；可挂载多个相册；支持任务队列/取消/进度/调度；记录每个任务的日志；图片元数据保留原始 JSON 字段；增加了站点级筛选/编辑/导出；`used_at` 等 ESP32 相关字段不再需要。
+与原项目差异：数据库改为 PostgreSQL；可挂载多个相册；支持任务队列/取消/进度/调度；记录每个任务的日志；图片元数据保留原始 JSON 字段；增加了站点级筛选/编辑/导出；新增可选的本地人脸识别、人物/标签/关系、人脸管理页与打分上下文；`used_at` 等 ESP32 相关字段不再需要。
 
 ## 数据保存
 
 ### 表结构（节选）
 
-- `settings(key, value jsonb, updated_at)`：分区配置（analysis / scoring / scan / schedule / prompts / general）
+- `settings(key, value jsonb, updated_at)`：分区配置（analysis / scoring / scan / schedule / face / prompts / general）
 - `channels`：模型渠道（name、provider、base_url、api_key、model_name、priority、enabled、timeout_sec、temperature_main、temperature_side、extra_headers、extra_body、note）
 - `albums`：相册（name、path、enabled、recursive、skip_screenshots、extensions、last_scan_at、last_scan_found）
-- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at）
+- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`）
+- `persons`：人物（name、tags jsonb、note、cover_face_id）
+- `faces`：检测到的人脸（photo_id、person_id、bbox 归一化坐标、det_score、quality、embedding jsonb 512 维、thumb_name、source_width/source_height）；`person_id` 为空表示未分组
+- `person_relations`：人物关系（person_id、related_person_id、relation、note，方向为 A 是 B 的 relation）
 - `jobs`：分析任务（kind、album_ids、options、status、total、processed、succeeded、failed、skipped、current_path、message、error、cancel_requested、时间）
 - `job_logs`：任务日志（job_id、ts、level、message）
 - `photos` 的唯一键是 `(album_id, path)`；删除相册会级联删除该相册的照片记录。
@@ -292,7 +318,7 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.1.0 docker compose up -d
 ### 持久化卷
 
 - `inkpick-pgdata`: PostgreSQL 数据（`docker-compose down` 不删除；`down -v` 才会删除）
-- `inkpick-data`: 缩略图缓存、日志、会话密钥
+- `inkpick-data`: 缩略图缓存、人脸缩略图（`/data/faces`）、人脸模型（`/data/models/insightface`）、日志、会话密钥
 
 备份数据库：
 
@@ -319,7 +345,7 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | GET | `/healthz` | 健康检查（含 DB 连通性，200/503） |
 | GET | `/api/overview` | 概览统计、任务、数据库状态、调度 |
 | GET | `/api/settings`、`/api/defaults` | 当前设置 / 内置默认与内置服务商 |
-| PUT | `/api/settings/<section>` | 保存 analysis / scoring / scan / schedule / prompts / general |
+| PUT | `/api/settings/<section>` | 保存 analysis / scoring / scan / schedule / face / prompts / general（支持局部字段，未传字段保持当前值） |
 | POST | `/api/settings/<section>/reset` | 重置某分区为默认 |
 | GET/POST | `/api/channels` | 渠道列表 / 新建（`api_key` 不回显） |
 | PUT/DELETE | `/api/channels/<id>` | 修改 / 删除（留空 `api_key` 保持原值，`clear_api_key:true` 清空） |
@@ -332,11 +358,24 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | GET/POST | `/api/jobs` | 任务列表 / 创建（`{"kind":"full"|"incremental"|"album","album_ids":[...],"options":{"concurrency":..,"batch_limit":..}}`） |
 | GET | `/api/jobs/<id>` | 任务详情 + 日志 |
 | POST | `/api/jobs/<id>/cancel` | 取消任务（排队中立即取消，运行中等待当前照片完成） |
-| GET | `/api/photos` | 图库查询（分页、筛选、排序，参数同上） |
-| GET | `/api/photos/<id>` | 照片详情（含 EXIF/原始 JSON） |
+| GET | `/api/photos` | 图库查询（分页、筛选、排序；新增 `face_status`、`person_id` 过滤，搜索含人物姓名/标签） |
+| GET | `/api/photos/<id>` | 照片详情（含 EXIF/原始 JSON、`faces` 人脸列表） |
 | PATCH | `/api/photos/<id>` | 修改文字/分数 |
 | DELETE | `/api/photos/<id>` | 删除记录（不删除文件） |
 | POST | `/api/photos/<id>/analyze` | 单张重新分析任务 |
+| POST | `/api/photos/<id>/face` | 重置该照片人脸状态并让后台重新识别（清空该照片人脸记录） |
+| GET | `/api/faces/status` | 人脸后台状态、进度计数、资源采样与当前设置 |
+| GET | `/api/persons?search=` | 人物列表（含标签、人脸数、关系数） |
+| POST | `/api/persons` | 新建人物（可带 `face_ids`） |
+| GET/PATCH/DELETE | `/api/persons/<id>` | 人物详情（含人脸与关系）/ 修改姓名标签备注封面 / 删除人物 |
+| POST | `/api/persons/merge` | 合并人物（`source_id` → `target_id`） |
+| POST/DELETE | `/api/person-relations/...` | 添加（POST `/api/person-relations`）/ 删除（DELETE `/api/person-relations/<id>`）人物关系 |
+| GET | `/api/faces?limit=&offset=` | 未分组人脸列表（含照片信息与缩略图路径） |
+| GET | `/api/faces/<id>/thumb` | 人脸缩略图 |
+| POST | `/api/faces/cluster` | 自动聚合：未分组人脸先匹配现有人物，剩余聚为新人物 |
+| POST | `/api/faces/rematch` | 只重新匹配未分组人脸（不重新检测） |
+| POST | `/api/faces/assign` / `/api/faces/unassign` | 人脸指定到人物 / 移出人物 |
+| POST | `/api/faces/redetect` | 重新识别人脸（`{photo_ids:[...]}` 或 `{scope:"failed"|"all"}`） |
 | GET | `/api/photos/<id>/image` | 原图（inline） |
 | GET | `/api/photos/<id>/thumbnail?w=480` | 缩略图（缓存） |
 | GET | `/api/photos/export` | 导出 CSV（支持相同筛选参数） |
@@ -374,15 +413,16 @@ curl http://localhost:8765/api/jobs/1
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql://inkpick:inkpick@db:5432/inkpick`（compose 中由 `INKPICK_DB_PASSWORD` 拼接） | PostgreSQL 连接串 |
-| `INKPICK_DATA_DIR` | `/data` | 缩略图、日志、会话密钥 |
+| `INKPICK_DATA_DIR` | `/data` | 缩略图、人脸缩略图/模型、日志、会话密钥 |
 | `INKPICK_ALBUMS_DIR` | `/albums` | 相册根目录（只读） |
 | `INKPICK_ADMIN_PASSWORD` | 空 | 非空则要求登录控制台（密码即该值） |
 | `INKPICK_SECRET_KEY` | 自动生成并保存到 `/data/.secret_key` | Flask session 密钥 |
 | `INKPICK_ALLOW_ANY_ALBUM_PATH` | `0` | 是否允许添加 `/albums` 以外的目录 |
-| `INKPICK_DISABLE_BACKGROUND` | `0`（仅在测试时设 1） | 禁用任务管理器与调度器 |
+| `INKPICK_DISABLE_BACKGROUND` | `0`（仅在测试时设 1） | 禁用任务管理器、调度器与人脸后台 |
 | `INKPICK_SCHEDULER_TICK_SECONDS` | `30` | 调度器检查间隔 |
+| `INKPICK_FACE_MOCK` | `0`（仅自动化测试设 1） | 启用确定性假人脸引擎，不下载/不推理真实模型 |
 
-`docker-compose.yml` 变量（放在 `.env`）：`INKPICK_PORT`、`INKPICK_DB_PASSWORD`、`INKPICK_ADMIN_PASSWORD`、`INKPICK_SECRET_KEY`、`INKPICK_ALLOW_ANY_ALBUM_PATH`。
+`docker-compose.yml` 变量（放在 `.env`）：`INKPICK_PORT`、`INKPICK_DB_PASSWORD`、`INKPICK_ADMIN_PASSWORD`、`INKPICK_SECRET_KEY`、`INKPICK_ALLOW_ANY_ALBUM_PATH`、`INKPICK_IMAGE`、`INKPICK_PULL_POLICY`、`INKPICK_FACE_MOCK`（测试用）。
 
 安全提醒：默认不设登录密码，任何能访问 8765 端口的人都能打开控制台。暴露到公网前请设置 `INKPICK_ADMIN_PASSWORD`，并配置 HTTPS/反向代理或只允许内网访问。
 
@@ -399,6 +439,12 @@ curl http://localhost:8765/api/jobs/1
 - **相册目录被误删记录**：仅当相册目录存在且扫描到至少一张图片时才会清理“库里存在、磁盘不存在”的记录；挂载缺失时只跳过并记录警告。
 - **数据库备份**：见上文 `pg_dump`；`docker compose down -v` 会删除卷，请勿误用。
 - **扩展名**：支持 `jpg jpeg png bmp webp heic heif`（可在扫描设置里增删），HEIC 依赖 pillow-heif。
+- **人脸识别没反应/一直待识别**：确认“本地人脸识别”已启用；首次启用会在后台下载模型到 `/data/models/insightface`（需要联网，`/api/faces/status` 会显示加载/错误状态）。查看人脸管理页顶部状态与原因。
+- **人脸识别被暂停**：资源保护检测到整机 CPU、内存或可用内存超过阈值；等资源恢复或到设置里调整阈值/最少可用内存。模型加载与首次推理也会占用资源。
+- **分析任务卡在“等待人脸识别”**：说明开启了“仅对已人脸识别的照片打分”且该照片还没识别完（可能模型在下载或资源保护暂停）。到人脸管理页看状态；也可以先取消任务、关闭该开关再分析。
+- **宝宝跨年龄识别不准**：本地模型对儿童跨年龄没有专门训练；可在启用前/后给自己宝宝的照片手动建人物并归并样本，降低匹配阈值、使用自动聚合 + 手动合并，或选 antelopev2 并接受更慢的推理。人脸识别结果只是给打分的参考，不会替代看片。
+- **想更换人脸模型包**：模型包切换后后台会重新加载/下载到 `/data/models/insightface`；旧模型文件夹保留在 `/data`，可手动清理不用的包以节省空间。
+- **离线环境预下载模型**：先用可联网环境在测试栈启用一次人脸识别（选择需要的模型包），然后把 `inkpick-data` 卷里的 `/data/models/insightface` 目录复制到离线环境相同位置；也可用 `docker run` 挂载 `/data` 执行 InsightFace 的下载。
 
 ## 本地开发 / 验证
 
@@ -412,6 +458,10 @@ DATABASE_URL=postgresql://inkpick:inkpick@localhost:5432/inkpick python app.py
 端到端验证（**仅在全新部署的测试栈运行**；脚本会创建测试相册/渠道、停用其他已启用渠道、覆盖测试设置，结束时恢复提示词默认值）：
 
 ```bash
+# 测试栈临时开启确定性假人脸引擎（正式部署请保持 0 或删除此项）
+echo 'INKPICK_FACE_MOCK=1' >> .env
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+
 docker run -d --name inkpick-mock-vlm --network inkpick-net \
   -v "$(pwd)/scripts:/scripts:ro" python:3.12-slim python /scripts/mock_vlm.py
 # 注意：容器内 /albums 是只读挂载，测试图要用一次性容器写到宿主机 ./albums
@@ -423,12 +473,15 @@ python scripts/e2e_test.py --base http://localhost:8765 \
 
 Windows 上宿主机的 `docker` 可能由 `~/.local/bin/docker.cmd` 提供，可加 `--docker "C:\Users\<你>\.local\bin\docker.cmd"`（脚本用它停/启 `inkpick-db` 验证数据库断连检测）。
 
-测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、数据库断连/恢复检测、页面与静态资源等。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态：
+> Windows Git Bash 下 `$(pwd)` 得到的是 `/c/...`，本机 Docker 包装器不会转换这种路径；绑定挂载请直接写 `C:/Users/...`。脚本内的 `--albums-host` 仍是宿主机路径。
+
+测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、数据库断连/恢复检测、页面与静态资源等（当前共 **137** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
 
 ```bash
 docker rm -f inkpick-mock-vlm
 docker compose down -v
 rm -rf albums/test_family albums/test_trip
+sed -i '/^INKPICK_FACE_MOCK=1$/d' .env   # 或者手工删除/设回 0
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
@@ -438,9 +491,16 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 - **InkTime**（<https://github.com/dai-hongtao/InkTime>，MIT License，Copyright (c) 2025 dai-hongtao）：InkPick 的照片分析流程、打分与一句话文案提示词、默认评分参数、离线中文城市库以及部分实现思路均来自或改编自 InkTime 的照片分析部分。原版权与许可声明已保留在 `LICENSE` 与 `NOTICE.md` 中。ESP32 固件、墨水屏 `.bin` 渲染、PCB 硬件设计等未包含在本项目中。
 - **GeoNames**（<https://www.geonames.org/>，© GeoNames contributors，CC BY 4.0）：`data/world_cities_zh.csv` 中的城市数据基于 GeoNames 数据制作。
-- **第三方运行时组件**：Flask、requests、Pillow、pillow-heif、psycopg2、gunicorn、psutil、exiftool、PostgreSQL 等遵循各自许可证。
+- **InsightFace**（<https://github.com/deepinsight/insightface>）：本地人脸识别使用 InsightFace Python 包。其**代码**以 MIT License 发布；其**预训练模型**（buffalo_sc / buffalo_s / buffalo_l / antelopev2 等）按上游 README 声明仅限**非商业研究用途**，商业使用需联系 InsightFace 取得授权（`recognition-oss-pack@insightface.ai` 等，以官方最新说明为准）。InkPick 镜像**不随附**这些模型，首次启用时由 InsightFace 从官方地址下载到数据卷 `/data/models/insightface`；请自行确认使用场景符合模型许可。
+- **第三方运行时组件**：Flask、requests、Pillow、pillow-heif、psycopg2、gunicorn、psutil、NumPy、ONNX Runtime、OpenCV、scikit-image、SciPy、exiftool、PostgreSQL 等遵循各自许可证。
 
-如果你再次分发或以本项目为基础发布新版本，请保留 `LICENSE` 与 `NOTICE.md`，并在说明中注明对 InkTime 与 GeoNames 的致谢。
+如果你再次分发或以本项目为基础发布新版本，请保留 `LICENSE` 与 `NOTICE.md`，并在说明中注明对 InkTime、GeoNames 与 InsightFace 的致谢；如涉及人脸模型的商业用途，请先取得 InsightFace 模型授权。
+
+## 后续规划（导航已预留扩展位置）
+
+- **选片**：计划复用现有照片筛选/评分、人物标签与关系、`face_status`/分析状态，新增选片批次与导出；页面放在新的“输出”分组，避免现有导航继续膨胀。
+- **墨水屏照片**：计划复用 `photos`/人物数据与离线渲染，增加生成任务与尺寸/裁剪选项；分析核心和现有数据库字段保持兼容。
+- 当前导航已分为“照片与人物 / AI 分析 / 系统”三组；人脸管理与后续输出功能各自独立，不把管理项塞进“打分与文案”页。
 
 ## 设计说明与取舍
 
@@ -450,3 +510,6 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 - **提示词可编辑**：默认值从原项目 AST 提取保存于 `data/default_prompts.json`；重启后以数据库 `settings.prompts` 为准，点“填入内置默认”可恢复。
 - **相册扫描与任务**：扫描在工作线程任务中进行（除手动“扫描”按钮外不阻塞页面）；照片记录用 `(album_id, path)` 唯一键；文件路径为容器内路径，请保持挂载路径稳定，否则会被视为新照片。
 - **原始字段兼容**：保留 InkTime 的 `exif_json`、`raw_json` 与所有主要 EXIF 列，便于以后接回 ESP32/渲染脚本；目前不包含渲染与 ESP32 代码。
+- **人脸识别为什么单独后台线程**：避免阻塞模型打分的 API 请求队列；单线程 ONNX 推理 + 每张照片前资源采样，NAS 慢但不会把整机瞬间打满；人脸识别失败/暂停不影响原有分析流程。
+- **人物匹配用最大相似度**：一个宝宝可能有多张不同年龄的人脸，按每张已有样本取最大相似度，比单一脸部均值更宽容；再配合自动聚合与手动合并，避免跨年龄误判。
+- **人脸模型不随镜像分发**：模型体积大且许可有限制；改为首次启用时下载到 `/data`，默认不启用时不会占用空间。

@@ -20,6 +20,7 @@ import pillow_heif
 import config
 import db
 import defaults
+import faces
 
 pillow_heif.register_heif_opener()
 
@@ -629,6 +630,9 @@ def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -
     files = scan_album_files(album, scan_settings)
     found = {f["path"] for f in files}
     added = changed = 0
+    changed_ids: list[int] = []
+    thumb_names: list[str] = []
+    removed = 0
     with db.conn() as c:
         cur = c.cursor(cursor_factory=RealDictCursor)
         for f in files:
@@ -647,24 +651,43 @@ def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -
             elif int(row["file_size"]) != f["size"] or abs(float(row["file_mtime"]) - f["mtime"]) > 0.001:
                 cur.execute(
                     "UPDATE photos SET filename=%s, file_size=%s, file_mtime=%s, status='pending', "
-                    "attempts=0, error=NULL, updated_at=now() WHERE id=%s",
+                    "attempts=0, error=NULL, face_status='pending', face_attempts=0, face_error=NULL, "
+                    "face_count=0, face_recognized_at=NULL, updated_at=now() WHERE id=%s",
                     (f["filename"], f["size"], f["mtime"], row["id"]),
                 )
+                changed_ids.append(int(row["id"]))
                 changed += 1
 
-        removed = 0
+        if changed_ids:
+            cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (changed_ids,))
+            thumb_names.extend([r["thumb_name"] for r in cur.fetchall() if r["thumb_name"]])
+            cur.execute("DELETE FROM faces WHERE photo_id = ANY(%s)", (changed_ids,))
+
         if cleanup_deleted and found:
             cur.execute("SELECT id, path FROM photos WHERE album_id = %s", (album["id"],))
             existing = [(r["id"], r["path"]) for r in cur.fetchall()]
             to_delete = [pid for pid, p in existing if p not in found]
             for i in range(0, len(to_delete), 1000):
                 chunk = to_delete[i : i + 1000]
+                cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (chunk,))
+                thumb_names.extend([r["thumb_name"] for r in cur.fetchall() if r["thumb_name"]])
                 cur.execute("DELETE FROM photos WHERE id = ANY(%s)", (chunk,))
             removed = len(to_delete)
         cur.execute(
             "UPDATE albums SET last_scan_at = now(), last_scan_found = %s WHERE id = %s",
             (len(files), album["id"]),
         )
+    if thumb_names:
+        for name in thumb_names:
+            try:
+                p = config.FACE_THUMB_DIR / name
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+        faces.invalidate_index()
+    if changed_ids:
+        faces.invalidate_index()
     return {"found": len(files), "added": added, "changed": changed, "removed": removed}
 
 
@@ -719,7 +742,7 @@ def _to_float(v) -> Optional[float]:
 
 
 def analyze_photo(path: Path, settings: dict, channels: list[dict],
-                  log: Optional[Callable[[str], None]] = None) -> dict:
+                  log: Optional[Callable[[str], None]] = None, face_context: str = "") -> dict:
     """Full analysis for one photo: scoring VLM + optional side caption VLM + EXIF/city."""
     started = time.perf_counter()
     analysis = settings["analysis"]
@@ -729,11 +752,14 @@ def analyze_photo(path: Path, settings: dict, channels: list[dict],
     exif_info = read_exif(path)
     timeout = float(analysis.get("timeout_sec") or 600)
     cooldown = float(analysis.get("failover_cooldown_sec") or 0)
+    scoring_user = prompts.get("scoring_user") or ""
+    if face_context:
+        scoring_user = f"{scoring_user}\n\n{face_context}"
 
     raw_result, channel = call_with_fallback(
         channels,
         prompts.get("scoring_system") or "",
-        prompts.get("scoring_user") or "",
+        scoring_user,
         b64,
         temperature=float(analysis.get("temperature_main", 0.2)),
         max_tokens=None,

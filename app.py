@@ -38,6 +38,7 @@ import analyzer
 import config
 import db
 import defaults
+import faces
 import jobs
 
 # ---------------------------------------------------------------------------
@@ -133,7 +134,8 @@ def _bootstrap() -> None:
     if not config.DISABLE_BACKGROUND:
         job_manager.start()
         scheduler.start()
-        logger.info("job manager and scheduler started")
+        faces.manager.start()
+        logger.info("job manager, scheduler and face manager started")
     logger.info("InkPick %s started (%s)", config.APP_VERSION, config.ALBUMS_DIR)
 
 
@@ -259,7 +261,8 @@ def _validate_section(section: str, payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("设置内容必须是对象")
     allowed = defaults.SECTION_KEYS.get(section, [])
-    merged = dict(defaults.DEFAULT_SETTINGS[section])
+    # 以当前值为基础做局部更新，避免只提交某几个键时把同分区其它设置重置为默认值。
+    merged = dict(db.get_settings().get(section, defaults.DEFAULT_SETTINGS[section]))
     for key in allowed:
         if key in payload:
             merged[key] = payload[key]
@@ -310,6 +313,13 @@ def _validate_section(section: str, payload: dict) -> dict:
             raise ValueError("打分标准提示词不能为空")
         if not str(value.get("scoring_user") or "").strip():
             raise ValueError("打分用户提示词不能为空")
+    elif section == "face":
+        if value.get("model_pack") not in defaults.VALID_FACE_MODEL_PACKS:
+            raise ValueError("model_pack 必须是 buffalo_sc / buffalo_s / buffalo_l / antelopev2")
+        if int(value.get("det_size") or 0) < 320 or int(value.get("det_size") or 0) > 1280:
+            raise ValueError("det_size 需要在 320~1280 之间")
+        if float(value.get("cluster_threshold") or 0) > 0.95 or float(value.get("match_threshold") or 0) > 0.95:
+            raise ValueError("人脸匹配/聚合阈值需要在 0.1~0.95 之间")
     return value
 
 
@@ -320,7 +330,11 @@ def api_settings_get():
 
 @app.get("/api/defaults")
 def api_defaults():
-    return jsonify(settings=defaults.DEFAULT_SETTINGS, providers=defaults.PROVIDERS)
+    return jsonify(
+        settings=defaults.DEFAULT_SETTINGS,
+        providers=defaults.PROVIDERS,
+        face_model_packs=defaults.FACE_MODEL_PACKS,
+    )
 
 
 @app.put("/api/settings/<section>")
@@ -849,6 +863,221 @@ def api_jobs_cancel(jid: int):
 
 
 # ---------------------------------------------------------------------------
+# 人脸 / 人物管理
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/faces/status")
+def api_faces_status():
+    return jsonify(
+        face=faces.manager.status(),
+        settings=db.get_settings().get("face", {}),
+    )
+
+
+@app.get("/api/persons")
+def api_persons_list():
+    search = (request.args.get("search") or "").strip()
+    try:
+        limit = int(request.args.get("limit", "500"))
+    except Exception:
+        limit = 500
+    return jsonify(persons=faces.list_persons(search, limit))
+
+
+@app.post("/api/persons")
+def api_persons_create():
+    try:
+        body = _body()
+        face_ids = _int_list(body.get("face_ids"))
+        if face_ids:
+            with db.conn() as c:
+                cur = c.cursor()
+                cur.execute("SELECT COUNT(*) FROM faces WHERE id = ANY(%s)", (face_ids,))
+                if int(cur.fetchone()[0]) != len(set(face_ids)):
+                    return _bad("部分人脸不存在")
+        person = faces.create_person(face_ids, body.get("name"), body.get("tags"))
+        return jsonify(person=person), 201
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.get("/api/persons/<int:pid>")
+def api_person_detail(pid: int):
+    person = faces.get_person(pid)
+    if not person:
+        return _bad("人物不存在", 404)
+    return jsonify(person=person)
+
+
+@app.patch("/api/persons/<int:pid>")
+def api_person_update(pid: int):
+    if not faces.get_person(pid):
+        return _bad("人物不存在", 404)
+    try:
+        body = _body()
+        fields = {k: body[k] for k in ("name", "tags", "note", "cover_face_id") if k in body}
+        person = faces.update_person(pid, fields)
+        return jsonify(person=person)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.delete("/api/persons/<int:pid>")
+def api_person_delete(pid: int):
+    if not faces.delete_person(pid):
+        return _bad("人物不存在", 404)
+    return jsonify(ok=True)
+
+
+@app.post("/api/persons/merge")
+def api_persons_merge():
+    try:
+        body = _body()
+        source_id = int(body.get("source_id"))
+        target_id = int(body.get("target_id"))
+        person = faces.merge_persons(source_id, target_id)
+        return jsonify(person=person)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/person-relations")
+def api_person_relation_add():
+    try:
+        body = _body()
+        relation = faces.add_relation(
+            int(body.get("person_id")),
+            int(body.get("related_person_id")),
+            str(body.get("relation") or ""),
+            str(body.get("note") or ""),
+        )
+        return jsonify(relation=relation), 201
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.delete("/api/person-relations/<int:rid>")
+def api_person_relation_delete(rid: int):
+    if not faces.delete_relation(rid):
+        return _bad("关系不存在", 404)
+    return jsonify(ok=True)
+
+
+@app.get("/api/faces")
+def api_faces_list():
+    try:
+        limit = int(request.args.get("limit", "120"))
+        offset = int(request.args.get("offset", "0"))
+    except Exception:
+        limit, offset = 120, 0
+    rows, total = faces.list_unassigned_faces(limit, offset)
+    return jsonify(faces=rows, total=total)
+
+
+@app.get("/api/faces/<int:fid>/thumb")
+def api_face_thumb(fid: int):
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute("SELECT thumb_name FROM faces WHERE id = %s", (fid,))
+        row = cur.fetchone()
+    if not row or not row[0]:
+        abort(404)
+    p = config.FACE_THUMB_DIR / str(row[0])
+    if not p.is_file():
+        abort(404)
+    return send_file(p, mimetype="image/jpeg", max_age=86400)
+
+
+@app.post("/api/faces/cluster")
+def api_faces_cluster():
+    try:
+        body = _body()
+        s = db.get_settings().get("face", {})
+        match_threshold = float(body.get("match_threshold", s.get("match_threshold", 0.42)))
+        cluster_threshold = float(body.get("cluster_threshold", s.get("cluster_threshold", 0.38)))
+        if not (0.1 <= match_threshold <= 0.95 and 0.1 <= cluster_threshold <= 0.95):
+            raise ValueError("阈值需要在 0.1~0.95 之间")
+        result = faces.cluster_unassigned(cluster_threshold, match_threshold)
+        return jsonify(result=result)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/faces/rematch")
+def api_faces_rematch():
+    try:
+        body = _body()
+        s = db.get_settings().get("face", {})
+        threshold = float(body.get("threshold", s.get("match_threshold", 0.42)))
+        if not (0.1 <= threshold <= 0.95):
+            raise ValueError("阈值需要在 0.1~0.95 之间")
+        matched = faces.match_unassigned(threshold)
+        return jsonify(matched=matched)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/faces/assign")
+def api_faces_assign():
+    try:
+        body = _body()
+        face_ids = _int_list(body.get("face_ids"))
+        person_id = int(body.get("person_id"))
+        if not faces.get_person(person_id):
+            return _bad("人物不存在", 404)
+        affected = faces.assign_faces(face_ids, person_id)
+        return jsonify(affected=affected)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/faces/unassign")
+def api_faces_unassign():
+    try:
+        body = _body()
+        affected = faces.unassign_faces(_int_list(body.get("face_ids")))
+        return jsonify(affected=affected)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/faces/redetect")
+def api_faces_redetect():
+    try:
+        body = _body()
+        scope = str(body.get("scope") or "")
+        ids = _int_list(body.get("photo_ids"))
+        if ids:
+            pass
+        elif scope == "failed":
+            with db.conn() as c:
+                cur = c.cursor()
+                cur.execute("SELECT id FROM photos WHERE face_status = 'failed'")
+                ids = [int(r[0]) for r in cur.fetchall()]
+        elif scope == "all":
+            with db.conn() as c:
+                cur = c.cursor()
+                cur.execute("SELECT id FROM photos")
+                ids = [int(r[0]) for r in cur.fetchall()]
+        else:
+            return _bad("需要 photo_ids 或 scope=failed/all")
+        count = faces.reset_photos_for_face(ids)
+        face_enabled = bool(db.get_settings().get("face", {}).get("enabled"))
+        return jsonify(reset=count, face_enabled=face_enabled)
+    except Exception as exc:
+        return _bad(str(exc))
+
+
+@app.post("/api/photos/<int:pid>/face")
+def api_photo_face_redetect(pid: int):
+    if not _get_photo(pid):
+        return _bad("照片不存在", 404)
+    count = faces.reset_photos_for_face([pid])
+    return jsonify(reset=count)
+
+
+# ---------------------------------------------------------------------------
 # 照片图库
 # ---------------------------------------------------------------------------
 
@@ -882,6 +1111,14 @@ def _photo_filters(args) -> tuple[str, list]:
     if status in ("analyzed", "pending", "failed"):
         where.append("p.status = %s")
         params.append(status)
+    face_status = val("face_status")
+    if face_status in ("pending", "processing", "done", "failed"):
+        where.append("p.face_status = %s")
+        params.append(face_status)
+    person_id = val("person_id")
+    if person_id.isdigit():
+        where.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_id = %s)")
+        params.append(int(person_id))
     for key, op in (("min_memory", ">="), ("max_memory", "<="), ("min_beauty", ">="), ("max_beauty", "<=")):
         raw = val(key)
         if raw:
@@ -928,9 +1165,11 @@ def _photo_filters(args) -> tuple[str, list]:
         where.append(
             "(p.caption ILIKE %s OR COALESCE(p.side_caption,'') ILIKE %s OR COALESCE(p.reason,'') ILIKE %s "
             "OR p.path ILIKE %s OR p.filename ILIKE %s OR COALESCE(p.type,'') ILIKE %s "
-            "OR COALESCE(p.exif_city,'') ILIKE %s)"
+            "OR COALESCE(p.exif_city,'') ILIKE %s OR EXISTS ("
+            "SELECT 1 FROM faces sf JOIN persons sp ON sp.id = sf.person_id "
+            "WHERE sf.photo_id = p.id AND (COALESCE(sp.name,'') ILIKE %s OR sp.tags::text ILIKE %s)))"
         )
-        params.extend([like] * 7)
+        params.extend([like] * 9)
     return (" AND ".join(where) if where else "TRUE"), params
 
 
@@ -957,7 +1196,8 @@ def api_photos_list():
             "p.memory_score, p.beauty_score, p.type, p.caption, p.side_caption, p.reason, "
             "p.exif_date, p.exif_datetime, p.exif_city, p.exif_gps_lat, p.exif_gps_lon, "
             "p.width, p.height, p.orientation, p.model_used, p.analyzed_at, p.edited_at, "
-            "p.updated_at, p.cost_seconds, p.attempts, p.error, p.file_size "
+            "p.updated_at, p.cost_seconds, p.attempts, p.error, p.file_size, "
+            "p.face_status, p.face_count, p.face_error "
             "FROM photos p JOIN albums a ON a.id = p.album_id "
             f"WHERE {where_sql} ORDER BY {sort} LIMIT %s OFFSET %s",
             params + [page_size, offset],
@@ -977,7 +1217,8 @@ def api_photos_export():
             "p.type, p.caption, p.side_caption, p.reason, p.exif_datetime, p.exif_date, p.exif_city, "
             "p.exif_make, p.exif_model, p.exif_iso, p.exif_exposure_time, p.exif_f_number, p.exif_focal_length, "
             "p.exif_gps_lat, p.exif_gps_lon, p.exif_gps_alt, p.width, p.height, p.orientation, "
-            "p.model_used, p.side_model_used, p.cost_seconds, p.analyzed_at, p.edited_at, p.attempts, p.error "
+            "p.model_used, p.side_model_used, p.cost_seconds, p.analyzed_at, p.edited_at, p.attempts, p.error, "
+            "p.face_status, p.face_count "
             "FROM photos p JOIN albums a ON a.id = p.album_id "
             f"WHERE {where_sql} ORDER BY p.id ASC LIMIT 200000",
             params,
@@ -989,6 +1230,7 @@ def api_photos_export():
         "exif_model", "exif_iso", "exif_exposure_time", "exif_f_number", "exif_focal_length",
         "exif_gps_lat", "exif_gps_lon", "exif_gps_alt", "width", "height", "orientation",
         "model_used", "side_model_used", "cost_seconds", "analyzed_at", "edited_at", "attempts", "error",
+        "face_status", "face_count",
     ]
     buf = io.StringIO()
     buf.write("\ufeff")
@@ -1021,7 +1263,8 @@ def api_photos_detail(pid: int):
     row = _get_photo(pid)
     if not row:
         return _bad("照片不存在", 404)
-    return jsonify(photo=row)
+    face_rows = faces.list_photo_faces(pid)
+    return jsonify(photo=row, faces=face_rows)
 
 
 @app.patch("/api/photos/<int:pid>")
@@ -1063,6 +1306,7 @@ def api_photos_update(pid: int):
 
 @app.delete("/api/photos/<int:pid>")
 def api_photos_delete(pid: int):
+    faces.delete_photo_face_data([pid])
     with db.conn() as c:
         cur = c.cursor()
         cur.execute("DELETE FROM photos WHERE id = %s RETURNING id", (pid,))
@@ -1173,6 +1417,10 @@ def api_overview():
         logger.exception("overview query failed")
         counts["error"] = str(exc)
         last_analyzed = None
+    try:
+        counts.update(faces.face_status_counts())
+    except Exception:
+        logger.exception("overview face counts failed")
     sched = settings.get("schedule", {})
     now_utc = datetime.now(timezone.utc)
     next_incremental = None
@@ -1245,11 +1493,14 @@ def api_system():
             "albums_dir": str(config.ALBUMS_DIR),
             "data_dir": str(config.DATA_DIR),
             "log_file": str(config.LOG_FILE),
+            "face_model_dir": str(config.FACE_MODEL_DIR),
+            "face_thumb_dir": str(config.FACE_THUMB_DIR),
         },
         database={"url": db._mask_url(config.DATABASE_URL)},
         uptime_seconds=round(uptime, 1),
         background_enabled=not config.DISABLE_BACKGROUND,
         scheduler_tick_seconds=config.SCHEDULER_TICK_SECONDS,
+        face_mock=config.FACE_MOCK,
     )
 
 

@@ -6,12 +6,14 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable, Optional
 
 from psycopg2.extras import Json, RealDictCursor
 
 import analyzer
 import config
 import db
+import faces
 
 logger = logging.getLogger("inkpick.jobs")
 
@@ -55,7 +57,8 @@ def _set_job(job_id: int, **fields) -> None:
         logger.exception("failed to update job %s", job_id)
 
 
-def _process_target(job_id: int, target: dict, settings: dict, channels: list[dict]) -> tuple[bool, str | None]:
+def _process_target(job_id: int, target: dict, settings: dict, channels: list[dict],
+                    cancel_check: Optional[Callable[[], bool]] = None) -> tuple[str, str | None]:
     photo_id = target["id"]
     path = Path(str(target["path"]))
     filename = target.get("filename") or path.name
@@ -66,7 +69,23 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
     try:
         if not path.exists():
             raise FileNotFoundError(f"文件不存在：{path}")
-        rec = analyzer.analyze_photo(path, settings, channels, log=log)
+        face_settings = settings.get("face") or {}
+        face_enabled = bool(face_settings.get("enabled"))
+        if face_enabled and face_settings.get("require_before_analysis"):
+            _set_job(job_id, message=f"等待人脸识别：{filename}")
+            log("等待人脸识别完成后再分析…")
+            face_state = faces.manager.wait_until_ready(photo_id, cancel_check=cancel_check)
+            if face_state == "cancelled":
+                return "skipped", "任务取消，未分析"
+            if face_state == "failed":
+                log("人脸识别失败（已超过最大尝试次数），跳过分析")
+                return "skipped", "人脸识别失败"
+            if face_state == "missing":
+                return "failed", "照片不存在"
+            if face_state == "disabled":
+                log("人脸识别未启用，跳过等待直接分析")
+        face_context = faces.photo_face_context(photo_id) if face_enabled else ""
+        rec = analyzer.analyze_photo(path, settings, channels, log=log, face_context=face_context)
         with db.conn() as c:
             cur = c.cursor()
             cur.execute(
@@ -112,7 +131,7 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
                     photo_id,
                 ),
             )
-        return True, None
+        return "ok", None
     except Exception as exc:
         err = str(exc)[:2000]
         try:
@@ -125,7 +144,7 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
                 )
         except Exception:
             logger.exception("failed to mark photo %s failed", photo_id)
-        return False, err
+        return "failed", err
 
 
 class JobManager:
@@ -258,6 +277,9 @@ class JobManager:
         analysis_settings = settings["analysis"]
 
         job_log(job_id, "info", f"开始任务：{KIND_LABELS.get(kind, kind)}")
+        face_settings = settings.get("face") or {}
+        if face_settings.get("require_before_analysis") and not face_settings.get("enabled"):
+            job_log(job_id, "warning", "已开启“仅分析已人脸识别的照片”，但人脸识别模块未启用，将直接分析。")
         targets: list[dict] = []
 
         if kind == "single":
@@ -334,7 +356,7 @@ class JobManager:
         concurrency = max(1, min(32, concurrency))
         job_log(job_id, "info", f"待处理 {total} 张，并发 {concurrency}，候选渠道 {len(channels)} 个")
 
-        completed = succeeded = failed = 0
+        completed = succeeded = failed = skipped_count = 0
         cancelled = False
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             pending: dict = {}
@@ -346,7 +368,10 @@ class JobManager:
                 while (not cancelled) and next_idx < total and len(pending) < concurrency:
                     t = targets[next_idx]
                     next_idx += 1
-                    fut = executor.submit(_process_target, job_id, t, settings, channels)
+                    fut = executor.submit(
+                        _process_target, job_id, t, settings, channels,
+                        lambda jid=job_id: self._is_cancel_requested(jid),
+                    )
                     pending[fut] = t
                 if not pending:
                     break
@@ -354,13 +379,16 @@ class JobManager:
                 for fut in done:
                     t = pending.pop(fut)
                     try:
-                        ok, err = fut.result()
+                        result, err = fut.result()
                     except Exception as exc:
-                        ok, err = False, str(exc)
+                        result, err = "failed", str(exc)
                     completed += 1
-                    if ok:
+                    if result == "ok":
                         succeeded += 1
                         job_log(job_id, "info", f"完成：{t.get('filename', '')} （{completed}/{total}）")
+                    elif result == "skipped":
+                        skipped_count += 1
+                        job_log(job_id, "warning", f"跳过：{t.get('filename', '')}：{err or '未完成'}")
                     else:
                         failed += 1
                         job_log(job_id, "error", f"失败：{t.get('filename', '')}：{err}")
@@ -369,13 +397,18 @@ class JobManager:
                         processed=completed,
                         succeeded=succeeded,
                         failed=failed,
+                        skipped=skipped_count,
                         current_path=t.get("filename"),
                     )
         if not cancelled and self._is_cancel_requested(job_id):
             cancelled = True
-        skipped = (total - completed) if cancelled else 0
+        skipped = skipped_count + ((total - completed) if cancelled else 0)
         status = "cancelled" if cancelled else "completed"
-        msg = f"完成 {succeeded} 张，失败 {failed} 张" + (f"，取消时剩余 {skipped} 张" if cancelled else "")
+        msg = f"完成 {succeeded} 张，失败 {failed} 张"
+        if skipped_count:
+            msg += f"，跳过 {skipped_count} 张"
+        if cancelled:
+            msg += f"，取消时剩余 {total - completed} 张"
         with db.conn() as c:
             cur = c.cursor()
             cur.execute(
@@ -398,6 +431,7 @@ def recover_orphans() -> None:
             )
     except Exception:
         logger.exception("recover orphans failed")
+    faces.recover_orphans()
 
 
 def has_active_jobs() -> bool:

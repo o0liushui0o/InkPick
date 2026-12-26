@@ -13,6 +13,10 @@ stops/starts the database container to test connectivity detection.
       /app/scripts/make_test_images.py /out
   python scripts/e2e_test.py --base http://localhost:8765 \
       --mock http://inkpick-mock-vlm:18080/v1/chat/completions --albums-host ./albums
+
+The face-recognition checks require the deterministic mock engine:
+  echo INKPICK_FACE_MOCK=1 >> .env    # 测试栈临时开启；正式部署请保持 0
+  docker compose -f docker-compose.yml -f docker-compose.build.yml up -d
 """
 from __future__ import annotations
 
@@ -115,6 +119,7 @@ def main() -> None:
     ok(code == 200 and code2 == 200, "get settings/defaults")
     sp = settings["settings"]["prompts"]
     dp = defaults["settings"]["prompts"]
+    ok(settings["settings"]["face"]["enabled"] is False, "face recognition default disabled")
     ok(sp == dp, "default prompts equal InkTime extracted prompts")
     ok("值得回忆度" in sp["scoring_system"] and "beauty_score" in sp["scoring_system"], "scoring prompt has original standards")
     ok("旁白" in sp["side_system"] or "电子相框" in sp["side_system"], "side caption prompt has original standards")
@@ -336,7 +341,136 @@ def main() -> None:
     if daily_job:
         wait_job(int(daily_job["id"]), timeout=120)
 
-    # 15. DB down/up detection
+    # 15. face recognition (requires INKPICK_FACE_MOCK=1)
+    code, sysd = api("/api/system")
+    ok(code == 200 and sysd.get("face_mock") is True, "face mock engine enabled for tests")
+    _, ov0 = api("/api/overview")
+    photo_count = int(ov0["counts"].get("photos") or 0)
+    ok(photo_count == 5, f"5 photos before face tests (got {photo_count})")
+    code, d = api("/api/settings/face", "PUT", {
+        "enabled": True, "require_before_analysis": False, "resource_guard_enabled": False,
+    })
+    ok(code == 200 and d["settings"]["enabled"] is True, "enable face recognition")
+
+    def wait_face_done(expected_done: int, timeout: float = 90) -> dict:
+        deadline2 = time.time() + timeout
+        last_state = None
+        while time.time() < deadline2:
+            code2, st = api("/api/faces/status")
+            if code2 != 200:
+                time.sleep(1)
+                continue
+            face2 = st["face"]
+            c2 = face2.get("counts", {})
+            last_state = (face2.get("state"), c2)
+            if face2.get("state") == "error":
+                raise AssertionError(f"face manager error: {face2.get('last_error')}")
+            if (
+                c2.get("face_done", 0) >= expected_done
+                and c2.get("face_pending", 0) == 0
+                and c2.get("face_processing", 0) == 0
+            ):
+                return face2
+            time.sleep(1)
+        raise AssertionError(f"face recognition did not finish: {last_state}")
+
+    face = wait_face_done(photo_count)
+    ok(face["counts"].get("face_failed", 0) == 0, "face recognition has no failures")
+    ok(face["counts"].get("faces") == 8, "5 test photos produce 8 faces")
+    ok(face["counts"].get("unassigned_faces") == 8, "faces initially unassigned")
+    _, d = api("/api/faces/cluster", "POST", {})
+    ok(d.get("result", {}).get("created_persons") == 3, "auto cluster creates 3 persons")
+    _, pd = api("/api/persons")
+    persons = pd.get("persons") or []
+    ok(len(persons) == 3, "3 persons listed")
+    ok(all(not p.get("name") for p in persons), "clustered persons initially unnamed")
+    if len(persons) < 3:
+        raise AssertionError("need 3 persons for face tests")
+    p1, p2, p3 = persons[0], persons[1], persons[2]
+    code, d = api(f"/api/persons/{p1['id']}", "PATCH", {"name": "测试宝宝", "tags": ["宝宝", "女儿"]})
+    ok(
+        code == 200 and d["person"]["name"] == "测试宝宝" and d["person"]["tags"] == ["宝宝", "女儿"],
+        "person name & tags saved",
+    )
+    code, d = api("/api/person-relations", "POST", {
+        "person_id": p1["id"], "related_person_id": p2["id"], "relation": "家人",
+    })
+    ok(code == 201, "person relation added")
+    _, det = api(f"/api/persons/{p1['id']}")
+    ok(any(r.get("relation") == "家人" for r in det["person"].get("relations", [])), "person relation stored")
+    p2_count = int(p2.get("face_count") or 0)
+    p3_count = int(p3.get("face_count") or 0)
+    code, d = api("/api/persons/merge", "POST", {"source_id": p3["id"], "target_id": p2["id"]})
+    ok(code == 200, "merge persons")
+    _, pd2 = api("/api/persons")
+    persons2 = pd2.get("persons") or []
+    ok(len(persons2) == 2, "merge reduces persons to 2")
+    merged = next((p for p in persons2 if p["id"] == p2["id"]), {})
+    ok(int(merged.get("face_count") or 0) == p2_count + p3_count, "merged person face count")
+    _, det = api(f"/api/persons/{p1['id']}")
+    faces_p1 = det["person"].get("faces") or []
+    ok(bool(faces_p1), "named person has faces")
+    if not faces_p1:
+        raise AssertionError("no faces for person 1")
+    test_photo_id = int(faces_p1[0]["photo_id"])
+    fid = int(faces_p1[0]["id"])
+    _, d = api("/api/faces/unassign", "POST", {"face_ids": [fid]})
+    ok(d.get("affected") == 1, "unassign one face")
+    _, d = api("/api/faces/rematch", "POST", {})
+    ok(d.get("matched", 0) >= 1, "rematch re-assigns unassigned face")
+    _, ov = api("/api/overview")
+    ok(ov["counts"].get("persons") == 2 and ov["counts"].get("faces") == 8, "overview face counts")
+    _, pg = api("/api/photos?face_status=done&page_size=50")
+    ok(pg.get("total") == photo_count, "gallery face_status filter")
+
+    # require-face waiting + resource guard + face context in scoring
+    api("/api/settings/face", "PUT", {
+        "enabled": True, "require_before_analysis": True,
+        "resource_guard_enabled": True, "memory_threshold_percent": 1.0,
+        "cpu_threshold_percent": 100.0, "min_free_memory_mb": 0, "guard_resume_seconds": 1,
+    })
+    code, d = api(f"/api/photos/{test_photo_id}/face", "POST", {})
+    ok(code == 200 and d.get("reset") == 1, "reset photo for face re-recognition")
+    paused = False
+    deadline2 = time.time() + 20
+    while time.time() < deadline2:
+        _, st = api("/api/faces/status")
+        if st["face"].get("state") == "paused":
+            paused = True
+            break
+        time.sleep(1)
+    ok(paused, "resource guard pauses face recognition")
+    code, d = api(f"/api/photos/{test_photo_id}/analyze", "POST", {})
+    ok(code == 200, "enqueue analysis while face paused")
+    job_id = int(d["job_id"])
+    waiting = False
+    deadline2 = time.time() + 20
+    while time.time() < deadline2:
+        _, jd = api(f"/api/jobs/{job_id}")
+        if jd["job"].get("status") == "running" and "等待人脸识别" in (jd["job"].get("message") or ""):
+            waiting = True
+            break
+        if jd["job"].get("status") in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(1)
+    ok(waiting, "analysis waits for face recognition")
+    api("/api/settings/face", "PUT", {"memory_threshold_percent": 99.0})
+    job, _ = wait_job(job_id, timeout=120)
+    ok(
+        job.get("status") == "completed" and int(job.get("succeeded") or 0) >= 1,
+        "analysis completes after face recognition",
+    )
+    _, ph = api(f"/api/photos/{test_photo_id}")
+    ok(ph["photo"].get("face_status") == "done", "face status done before scoring")
+    ok("已收到人脸上下文" in (ph["photo"].get("reason") or ""), "scoring received recognized face names/tags")
+    # 恢复人脸设置，避免影响后续数据库断连测试
+    api("/api/settings/face", "PUT", {
+        "enabled": False, "require_before_analysis": False,
+        "resource_guard_enabled": True, "memory_threshold_percent": 85.0,
+        "cpu_threshold_percent": 80.0, "min_free_memory_mb": 256, "guard_resume_seconds": 30,
+    })
+
+    # 16. DB down/up detection
     docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER
     subprocess.run(f"{docker_cmd} stop {DB_CONTAINER}", shell=True, check=True, capture_output=True)
     db_down = None

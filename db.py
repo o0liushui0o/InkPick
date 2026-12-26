@@ -92,6 +92,11 @@ CREATE TABLE IF NOT EXISTS photos (
     cost_seconds DOUBLE PRECISION,
     analyzed_at TIMESTAMPTZ,
     edited_at TIMESTAMPTZ,
+    face_status TEXT NOT NULL DEFAULT 'pending',
+    face_attempts INTEGER NOT NULL DEFAULT 0,
+    face_error TEXT,
+    face_count INTEGER NOT NULL DEFAULT 0,
+    face_recognized_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (album_id, path)
@@ -102,6 +107,52 @@ CREATE INDEX IF NOT EXISTS idx_photos_memory ON photos(memory_score DESC NULLS L
 CREATE INDEX IF NOT EXISTS idx_photos_beauty ON photos(beauty_score DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS idx_photos_analyzed ON photos(analyzed_at DESC NULLS LAST);
 CREATE INDEX IF NOT EXISTS idx_photos_exif_date ON photos(exif_date);
+CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
+
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_error TEXT;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_recognized_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS persons (
+    id BIGSERIAL PRIMARY KEY,
+    name TEXT,
+    tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    note TEXT,
+    cover_face_id BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS faces (
+    id BIGSERIAL PRIMARY KEY,
+    photo_id BIGINT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+    person_id BIGINT REFERENCES persons(id) ON DELETE SET NULL,
+    bbox JSONB,
+    det_score DOUBLE PRECISION,
+    quality DOUBLE PRECISION,
+    embedding JSONB NOT NULL,
+    thumb_name TEXT,
+    source_width INTEGER,
+    source_height INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id);
+CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+
+CREATE TABLE IF NOT EXISTS person_relations (
+    id BIGSERIAL PRIMARY KEY,
+    person_id BIGINT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+    related_person_id BIGINT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+    relation TEXT NOT NULL,
+    note TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (person_id, related_person_id, relation),
+    CHECK (person_id <> related_person_id)
+);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id BIGSERIAL PRIMARY KEY,

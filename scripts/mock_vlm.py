@@ -68,13 +68,16 @@ class Handler(BaseHTTPRequestHandler):
         if "图像识别测试" in system or "只回复两个字" in user_text:
             content = "正常"
         elif "memory_score" in system:
+            has_face_context = "已识别人物" in user_text
+            if has_face_context:
+                print("[mock-vlm] face-context received", flush=True)
             content = json.dumps(
                 {
                     "caption": "这是一张测试照片，画面干净，适合用来验证分析流程。",
                     "type": "日常",
                     "memory_score": 80.0,
                     "beauty_score": 70.0,
-                    "reason": "测试用固定评分",
+                    "reason": "测试用固定评分" + ("（已收到人脸上下文）" if has_face_context else ""),
                 },
                 ensure_ascii=False,
             )

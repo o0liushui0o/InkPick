@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.2.0] - 2026-12-26
+
+### Added
+
+- 可选本地人脸识别（默认关闭）：使用 InsightFace + ONNX Runtime 在本机 CPU 推理；模型包可选 buffalo_sc（极轻量）、buffalo_s、buffalo_l（默认均衡）、antelopev2（高精度）；模型不随镜像发布，首次启用下载到 `/data/models/insightface`。
+- 人脸后台线程 `FaceManager`：单线程低资源处理新增/变更照片；照片新增 `face_status`、`face_attempts`、`face_error`、`face_count`、`face_recognized_at` 标识；识别结果写入 `faces` 表。
+- 资源保护：按整机 CPU、内存占用和最少可用内存自动暂停人脸识别，恢复后继续；阈值、暂停重试间隔、线程数、模型检测尺寸等均可配置。
+- 新表 `persons`、`faces`、`person_relations`：人物姓名/标签/备注/封面、人脸 embedding/缩略图、人物关系。
+- 人脸管理页：人物卡片与详情、未分组人脸、自动聚合、合并为新人物、指定到人物、重新匹配、重新识别人脸（失败/全部）、写标签、添加/删除人物关系、合并人物、移出人脸、设封面。
+- 分析集成：“仅对已人脸识别的照片打分”开关；开启后分析任务等待该照片人脸识别完成；识别到的姓名、标签会注入打分 user 提示词（不注入一句话文案）。
+- 图库人脸状态筛选与照片详情人脸区；新增 `/api/faces/status`、`/api/persons`、`/api/faces/*` 等 API。
+- 导航按“照片与人物 / AI 分析 / 系统”分组，新增“人脸管理”入口，并为后续“输出（选片/墨水屏）”预留分组位置。
+- 端到端测试扩展到 137 项，覆盖人脸识别、聚合、标签/关系、合并、资源暂停/恢复、等待人脸识别与分析上下文注入。
+
+### Changed
+
+- `PUT /api/settings/<section>` 改为以当前设置为基准做局部更新，避免只提交部分字段时把同分区其它设置重置为默认值。
+- 相册扫描发现文件变更/删除时同步重置或清理人脸数据；删除照片时清理人脸缩略图。
+- 分析任务支持“跳过”计数（人脸失败达到上限等不阻塞其他照片）。
+- Docker 镜像安装 InsightFace 2.2 及依赖；增加 OpenCV 需要的系统库。
+- `.env.example` / compose 增加测试用 `INKPICK_FACE_MOCK`（正式部署默认 0）。
+
+### Notes
+
+- InsightFace 代码为 MIT；其预训练模型按上游声明仅限非商业研究用途，商业使用需向 InsightFace 取得授权。InkPick 不随镜像分发模型，致谢与限制见 [NOTICE.md](NOTICE.md)。
+- 小孩跨年龄识别准确率受模型训练数据限制；可用多张样本人脸、调低阈值、自动聚合/手动合并或尝试 antelopev2。
+
 ## [1.1.0] - 2026-12-26
 
 ### Added
