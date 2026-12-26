@@ -184,6 +184,31 @@ CREATE TABLE IF NOT EXISTS job_logs (
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_job_logs_job ON job_logs(job_id, id);
+
+CREATE TABLE IF NOT EXISTS frame_outputs (
+    display_date DATE PRIMARY KEY,
+    photo_id BIGINT REFERENCES photos(id) ON DELETE SET NULL,
+    photo_path TEXT NOT NULL,
+    selection_json JSONB,
+    crop_json JSONB,
+    ai_json JSONB,
+    bin_path TEXT NOT NULL,
+    preview_path TEXT,
+    bin_size INTEGER NOT NULL DEFAULT 0,
+    webdav_path TEXT,
+    status TEXT NOT NULL DEFAULT 'done',
+    error TEXT,
+    uploaded_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_frame_outputs_status ON frame_outputs(status);
+
+CREATE TABLE IF NOT EXISTS frame_state (
+    key TEXT PRIMARY KEY,
+    value JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 _settings_lock = threading.RLock()
@@ -306,6 +331,114 @@ def reset_setting_section(section: str) -> dict:
                 (section, Json(default)),
             )
     return default
+
+
+def list_frame_candidates() -> list[dict]:
+    """Photos eligible for the picture-frame selector (analyzed, dated, not screenshots)."""
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute(
+            """
+            SELECT id, album_id, path, filename, memory_score, beauty_score,
+                   caption, side_caption, type, exif_date, exif_city,
+                   exif_gps_lat, exif_gps_lon, exif_datetime, width, height
+            FROM photos
+            WHERE status = 'analyzed' AND memory_score IS NOT NULL
+              AND exif_date IS NOT NULL AND exif_date <> ''
+              AND lower(path) NOT LIKE '%screenshot%'
+              AND lower(filename) NOT LIKE '%screenshot%'
+            ORDER BY memory_score DESC, id
+            """
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def list_frame_outputs(start_date, end_date) -> list[dict]:
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute(
+            "SELECT * FROM frame_outputs WHERE display_date >= %s AND display_date <= %s "
+            "ORDER BY display_date",
+            (start_date, end_date),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+
+def get_frame_output(display_date) -> Optional[dict]:
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute("SELECT * FROM frame_outputs WHERE display_date = %s", (display_date,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def upsert_frame_output(display_date, record: dict) -> dict:
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute(
+            """
+            INSERT INTO frame_outputs(
+                display_date, photo_id, photo_path, selection_json, crop_json, ai_json,
+                bin_path, preview_path, bin_size, webdav_path, status, error,
+                uploaded_at, created_at, updated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now(), now())
+            ON CONFLICT (display_date) DO UPDATE SET
+                photo_id = EXCLUDED.photo_id,
+                photo_path = EXCLUDED.photo_path,
+                selection_json = EXCLUDED.selection_json,
+                crop_json = EXCLUDED.crop_json,
+                ai_json = EXCLUDED.ai_json,
+                bin_path = EXCLUDED.bin_path,
+                preview_path = EXCLUDED.preview_path,
+                bin_size = EXCLUDED.bin_size,
+                webdav_path = EXCLUDED.webdav_path,
+                status = EXCLUDED.status,
+                error = EXCLUDED.error,
+                uploaded_at = EXCLUDED.uploaded_at,
+                updated_at = now()
+            RETURNING *
+            """,
+            (
+                display_date,
+                record.get("photo_id"),
+                record.get("photo_path") or "",
+                Json(record.get("selection_json")) if record.get("selection_json") is not None else None,
+                Json(record.get("crop_json")) if record.get("crop_json") is not None else None,
+                Json(record.get("ai_json")) if record.get("ai_json") is not None else None,
+                record.get("bin_path") or "",
+                record.get("preview_path"),
+                int(record.get("bin_size") or 0),
+                record.get("webdav_path"),
+                record.get("status") or "done",
+                record.get("error"),
+                record.get("uploaded_at"),
+            ),
+        )
+        return dict(cur.fetchone())
+
+
+def get_frame_state(key: str, default: Any = None) -> Any:
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute("SELECT value FROM frame_state WHERE key = %s", (key,))
+        row = cur.fetchone()
+    return row["value"] if row else default
+
+
+def set_frame_state(key: str, value: Any) -> None:
+    ensure_schema()
+    with conn() as c:
+        cur = c.cursor()
+        cur.execute(
+            "INSERT INTO frame_state(key, value, updated_at) VALUES (%s, %s, now()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            (key, Json(value)),
+        )
 
 
 def mask_key(key: Optional[str]) -> str:

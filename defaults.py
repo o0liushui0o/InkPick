@@ -78,6 +78,19 @@ DEFAULT_SETTINGS: dict = {
         "min_free_memory_mb": 256,
     },
     "prompts": _load_prompts(),
+    "photo_frame": {
+        "enabled": False,
+        "memory_threshold": 70.0,
+        "candidate_count": 5,
+        "days_ahead": 30,
+        "webdav_url": "https://dav.jianguoyun.com/dav/",
+        "webdav_username": "",
+        "webdav_password": "",
+        "webdav_directory": "/InkPick",
+        "viewing_distance_cm": 100,
+        "dither_dbs": True,
+        "font_path": "",
+    },
     "general": {
         "app_title": "InkPick · 墨选",
         "gallery_show_captions": True,
@@ -127,6 +140,11 @@ NUMERIC_BOUNDS = {
     "cpu_threshold_percent": (1.0, 100.0),
     "memory_threshold_percent": (1.0, 100.0),
     "min_free_memory_mb": (0, 1_000_000),
+    # 电子相框
+    "memory_threshold": (0.0, 100.0),
+    "candidate_count": (1, 20),
+    "days_ahead": (1, 60),
+    "viewing_distance_cm": (20, 500),
 }
 
 # 人脸模型包（首次启用时会下载到 /data/models/insightface，需联网）

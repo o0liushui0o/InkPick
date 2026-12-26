@@ -40,6 +40,7 @@ import config
 import db
 import defaults
 import faces
+import inkframe
 import jobs
 
 # ---------------------------------------------------------------------------
@@ -136,7 +137,9 @@ def _bootstrap() -> None:
         job_manager.start()
         scheduler.start()
         faces.manager.start()
+        inkframe.manager.start()
         logger.info("job manager, scheduler and face manager started")
+        logger.info("电子相框选片服务已启动")
     logger.info("InkPick %s started (%s)", config.APP_VERSION, config.ALBUMS_DIR)
 
 
@@ -341,12 +344,45 @@ def _validate_section(section: str, payload: dict) -> dict:
             if not parsed_accel.netloc:
                 raise ValueError("模型下载加速地址格式不正确，例如 https://hf-mirror.com")
             value["download_accelerator_url"] = accelerator.rstrip("/")
+    elif section == "photo_frame":
+        raw_url = str(value.get("webdav_url") or "").strip()
+        if raw_url:
+            if not re.match(r"^https?://", raw_url, re.IGNORECASE):
+                raise ValueError("坚果云 WebDAV 地址必须以 http:// 或 https:// 开头")
+            parsed_url = urllib.parse.urlparse(raw_url)
+            if not parsed_url.netloc:
+                raise ValueError("坚果云 WebDAV 地址格式不正确")
+        value["webdav_url"] = raw_url
+        value["webdav_username"] = str(value.get("webdav_username") or "").strip()
+        raw_dir = str(value.get("webdav_directory") or "").replace("\\", "/").strip()
+        if ".." in [p for p in raw_dir.split("/") if p]:
+            raise ValueError("坚果云数据目录不能包含 ..")
+        clean_dir = "/".join(p for p in raw_dir.strip("/").split("/") if p)
+        value["webdav_directory"] = ("/" + clean_dir) if clean_dir else ""
+        if bool(value.get("enabled")):
+            if not value["webdav_url"] or not value["webdav_username"] or not value.get("webdav_password"):
+                raise ValueError("开启电子相框前，请填写坚果云 WebDAV 地址、账号和应用密码")
     return value
+
+
+def _photo_frame_public(pf: dict) -> dict:
+    out = dict(pf or {})
+    password = str(out.get("webdav_password") or "")
+    out["webdav_password"] = ""
+    out["webdav_password_set"] = bool(password)
+    return out
+
+
+def _settings_public() -> dict:
+    settings = db.get_settings()
+    if isinstance(settings.get("photo_frame"), dict):
+        settings["photo_frame"] = _photo_frame_public(settings["photo_frame"])
+    return settings
 
 
 @app.get("/api/settings")
 def api_settings_get():
-    return jsonify(settings=db.get_settings())
+    return jsonify(settings=_settings_public())
 
 
 @app.get("/api/defaults")
@@ -362,12 +398,24 @@ def api_defaults():
 def api_settings_put(section: str):
     try:
         body = _body()
+        if section == "photo_frame":
+            body = dict(body)
+            clear_password = _to_bool(body.pop("clear_webdav_password", False), False)
+            password = str(body.get("webdav_password") or "").strip()
+            if clear_password:
+                body["webdav_password"] = ""
+            elif not password or set(password) <= set("•*"):
+                # The UI never receives the saved password.  Leaving the field
+                # blank means "keep the existing password", not "clear it".
+                body.pop("webdav_password", None)
         value = _validate_section(section, body)
         if section == "schedule":
             current = db.get_settings().get("schedule", {})
             for k in ("last_incremental_at", "last_daily_full_date"):
                 value[k] = current.get(k)
         saved = db.save_setting_section(section, value)
+        if section == "photo_frame":
+            return jsonify(settings=_photo_frame_public(saved))
         return jsonify(settings=saved)
     except ValueError as exc:
         return _bad(str(exc))
@@ -385,6 +433,8 @@ def api_settings_reset(section: str):
         saved = db.save_setting_section("schedule", value)
     else:
         saved = db.reset_setting_section(section)
+    if section == "photo_frame":
+        return jsonify(settings=_photo_frame_public(saved))
     return jsonify(settings=saved)
 
 
@@ -924,6 +974,178 @@ def api_face_model_download():
         installed=faces.model_pack_installed(pack),
         model_pack=pack,
     )
+
+
+# ---------------------------------------------------------------------------
+# 电子相框：选片、预览、坚果云 WebDAV
+# ---------------------------------------------------------------------------
+
+
+def _iso_value(value) -> Optional[str]:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _frame_date(value: str):
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+@app.get("/api/inkframe/status")
+def api_inkframe_status():
+    settings = db.get_settings()
+    pf = settings.get("photo_frame") or {}
+    days = max(1, int(pf.get("days_ahead") or 30))
+    today = date.today()
+    window = inkframe._window_dates(days, today)
+    start, end = window[0], window[-1]
+    local_rows = {r["display_date"]: r for r in db.list_frame_outputs(start, end)}
+    refresh = _to_bool(request.args.get("refresh"), False)
+    remote_files, remote_error = inkframe.manager.remote_files(force=refresh)
+    rows = []
+    for d in window:
+        filename = f"{d.isoformat()}.bin"
+        local = local_rows.get(d)
+        remote = remote_files.get(filename) if remote_files is not None else None
+        local_info = None
+        if local:
+            selection = local.get("selection_json") or {}
+            local_info = {
+                "photo_id": local.get("photo_id"),
+                "photo_path": local.get("photo_path"),
+                "photo_filename": Path(str(local.get("photo_path") or "")).name,
+                "status": local.get("status"),
+                "error": local.get("error"),
+                "bin_size": local.get("bin_size"),
+                "webdav_path": local.get("webdav_path"),
+                "updated_at": _iso_value(local.get("updated_at")),
+                "uploaded_at": _iso_value(local.get("uploaded_at")),
+                "memory_score": selection.get("chosen_memory_score"),
+                "used_md": selection.get("used_md"),
+                "day_offset": selection.get("day_offset"),
+                "fallback_global": selection.get("fallback_global"),
+                "attempted_count": selection.get("attempted_count"),
+                "ai_ok": bool((local.get("ai_json") or [{}])[-1].get("ok")) if local.get("ai_json") else None,
+            }
+        preview_exists = bool(local and local.get("preview_path") and Path(str(local["preview_path"])).exists())
+        bin_exists = bool(local and local.get("bin_path") and Path(str(local["bin_path"])).exists())
+        remote_size = int(remote.get("size") or 0) if remote else None
+        rows.append({
+            "date": d.isoformat(),
+            "filename": filename,
+            "local": local_info,
+            "remote": {
+                "exists": bool(remote),
+                "size": remote_size,
+                "size_ok": bool(remote and remote_size == inkframe.BIN_BYTES),
+            } if remote_files is not None else None,
+            "preview_exists": preview_exists or bool(remote and remote_size == inkframe.BIN_BYTES),
+            "bin_exists": bin_exists or bool(remote),
+            "preview_url": f"/api/inkframe/preview/{d.isoformat()}.png",
+            "bin_url": f"/api/inkframe/bin/{filename}",
+        })
+    return jsonify(
+        ok=True,
+        today=today.isoformat(),
+        days=days,
+        expected_bin_bytes=inkframe.BIN_BYTES,
+        enabled=bool(pf.get("enabled")),
+        webdav_configured=inkframe._webdav_configured(pf),
+        webdav_directory=pf.get("webdav_directory") or "",
+        blank_present=bool(remote_files and inkframe.BLANK_FILENAME in remote_files),
+        remote_error=remote_error,
+        state=inkframe.manager.status(),
+        dates=rows,
+    )
+
+
+@app.post("/api/inkframe/run")
+def api_inkframe_run():
+    pf = db.get_settings().get("photo_frame") or {}
+    if not inkframe._webdav_configured(pf):
+        return _bad("请先填写坚果云 WebDAV 地址、账号和应用密码")
+    queued = inkframe.manager.enqueue_daily(manual=True)
+    return jsonify(queued=queued, state=inkframe.manager.status()), 202
+
+
+@app.post("/api/inkframe/reselect")
+def api_inkframe_reselect():
+    try:
+        body = _body()
+        target = _frame_date(str(body.get("date") or ""))
+        if not target:
+            return _bad("日期格式应为 YYYY-MM-DD")
+        pf = db.get_settings().get("photo_frame") or {}
+        if not inkframe._webdav_configured(pf):
+            return _bad("请先填写坚果云 WebDAV 地址、账号和应用密码")
+        days = max(1, int(pf.get("days_ahead") or 30))
+        if target not in inkframe._window_dates(days, date.today()):
+            return _bad("只能重新选择未来窗口内的日期")
+        queued = inkframe.manager.enqueue_reselect(target.isoformat(), manual=True)
+        return jsonify(queued=queued, state=inkframe.manager.status()), 202
+    except ValueError as exc:
+        return _bad(str(exc))
+
+
+@app.get("/api/inkframe/preview/<date_str>.png")
+def api_inkframe_preview(date_str: str):
+    target = _frame_date(date_str)
+    if not target:
+        abort(404)
+    rec = db.get_frame_output(target)
+    if rec and rec.get("preview_path"):
+        p = Path(str(rec["preview_path"]))
+        if p.exists() and p.is_file():
+            return send_file(str(p), mimetype="image/png", max_age=0)
+    pf = db.get_settings().get("photo_frame") or {}
+    if not inkframe._webdav_configured(pf):
+        abort(404)
+    try:
+        client = inkframe._webdav_client(pf)
+        data = client.get_file(f"{target.isoformat()}.bin")
+        image = inkframe.decode_e6_bin(data)
+    except Exception as exc:
+        logger.warning("读取电子相框预览失败：%s", exc)
+        abort(404)
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    p = inkframe.FRAME_PREVIEW_DIR / f"{target.isoformat()}.png"
+    try:
+        inkframe._atomic_write(p, buf.getvalue())
+    except Exception:
+        pass
+    return Response(buf.getvalue(), mimetype="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/inkframe/bin/<filename>")
+def api_inkframe_bin(filename: str):
+    match = inkframe.BIN_NAME_RE.match(filename)
+    if not match:
+        abort(404)
+    target = _frame_date(match.group(1))
+    if not target:
+        abort(404)
+    rec = db.get_frame_output(target)
+    if rec and rec.get("bin_path"):
+        p = Path(str(rec["bin_path"]))
+        if p.exists() and p.is_file():
+            return send_file(str(p), mimetype="application/octet-stream", as_attachment=True, download_name=filename, max_age=0)
+    pf = db.get_settings().get("photo_frame") or {}
+    if not inkframe._webdav_configured(pf):
+        abort(404)
+    try:
+        data = inkframe._webdav_client(pf).get_file(filename)
+    except Exception:
+        abort(404)
+    return Response(data, mimetype="application/octet-stream", headers={
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "no-store",
+    })
 
 
 @app.get("/api/persons")
@@ -1492,7 +1714,7 @@ def api_overview():
         app={"name": config.APP_NAME, "name_zh": config.APP_NAME_ZH, "version": config.APP_VERSION},
         counts=counts,
         db=status,
-        settings=settings,
+        settings=_settings_public(),
         active_jobs=active_jobs,
         recent_jobs=recent_jobs,
         last_analyzed_at=last_analyzed,

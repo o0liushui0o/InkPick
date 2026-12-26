@@ -930,6 +930,11 @@ const SETTING_SPECS = {
     resource_guard_enabled: 'bool', guard_resume_seconds: 'number', cpu_threshold_percent: 'number',
     memory_threshold_percent: 'number', min_free_memory_mb: 'number',
   },
+  photo_frame: {
+    enabled: 'bool', memory_threshold: 'number', candidate_count: 'number', days_ahead: 'number',
+    webdav_url: 'text', webdav_username: 'text', webdav_password: 'text', webdav_directory: 'text',
+    viewing_distance_cm: 'number', dither_dbs: 'bool', font_path: 'text',
+  },
 };
 
 function collectBySpec(form, spec) {
@@ -2188,6 +2193,193 @@ async function renderDatabase() {
 actions['database-refresh'] = () => renderDatabase();
 
 /* =========================================================================
+ * 电子相框 / 墨水屏
+ * ========================================================================= */
+
+function frameStateLine(st) {
+  const state = st.state || {};
+  if (state.running) return state.message || '正在处理…';
+  if (st.webdav_configured && st.remote_error) return `WebDAV 连接失败：${st.remote_error}`;
+  if (state.last_error) return `最近一次失败：${state.last_error}`;
+  if (state.message) return st.enabled ? state.message : `${state.message}（自动选片未开启）`;
+  if (st.webdav_configured) return st.enabled ? '已配置，等待每天 0 点自动检查' : '自动选片未开启；可手动补齐或重新选片';
+  return '尚未配置坚果云 WebDAV';
+}
+
+function frameDateLabel(day) {
+  const d = new Date(`${day}T00:00:00`);
+  const week = '日一二三四五六';
+  if (isNaN(d.getTime())) return day;
+  return `${day} · 周${week[d.getDay()]}`;
+}
+
+async function renderFrame() {
+  clearTimers();
+  contentEl().innerHTML = '<div class="loading">加载电子相框…</div>';
+  try {
+    const [sd, st] = await Promise.all([
+      api('/api/settings'),
+      api('/api/inkframe/status?refresh=1'),
+    ]);
+    state.settings = sd.settings;
+    const f = sd.settings.photo_frame || {};
+    const dates = st.dates || [];
+    const running = !!(st.state && st.state.running);
+    const cards = dates.map((row) => {
+      const local = row.local || null;
+      const remote = row.remote || null;
+      const isToday = row.date === st.today;
+      let badge = '待生成';
+      let badgeCls = 'warn';
+      if (local && local.status === 'done') { badge = '已生成'; badgeCls = 'ok'; }
+      else if (remote && remote.exists) { badge = '仅在云端'; badgeCls = 'blue'; }
+      else if (local && local.error) { badge = '生成失败'; badgeCls = 'err'; }
+      const previewSrc = `${row.preview_url}?v=${encodeURIComponent((local && local.updated_at) || 'remote')}`;
+      const preview = row.preview_exists
+        ? `<img class="frame-preview" loading="lazy" src="${esc(previewSrc)}" data-action="frame-view" data-url="${esc(previewSrc)}" data-title="${esc(row.date)} 成品预览" alt="${esc(row.date)} 预览" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'frame-preview placeholder',textContent:'预览不可用'}))">`
+        : '<div class="frame-preview placeholder">待选片</div>';
+      let remoteText = '云端未检查';
+      if (remote) {
+        if (remote.exists && remote.size_ok) remoteText = `云端 ${fmtBytes(remote.size)}`;
+        else if (remote.exists) remoteText = `云端文件异常 ${fmtBytes(remote.size)}`;
+        else remoteText = '云端缺失';
+      } else if (!st.webdav_configured) remoteText = '未配置 WebDAV';
+      const source = local && local.photo_filename
+        ? `<div class="frame-source" title="${esc(local.photo_path || '')}">${esc(local.photo_filename)}</div>
+           <div class="frame-meta">回忆分 ${fmtNum(local.memory_score, 1)} · ${esc(local.used_md || '历史日期')}${local.fallback_global ? ' · 全局兜底' : ''}</div>`
+        : '';
+      const err = (local && local.error) || '';
+      const actionDisabled = running ? 'disabled' : '';
+      const binBtn = row.bin_exists ? `<a class="btn small ghost" href="${esc(row.bin_url)}">.bin</a>` : '';
+      return `<article class="frame-card ${isToday ? 'today' : ''}">
+        <div class="frame-card-head">
+          <div><div class="frame-date">${esc(frameDateLabel(row.date))}</div>${isToday ? '<span class="frame-today-tag">今天</span>' : ''}</div>
+          <span class="badge ${badgeCls}">${esc(badge)}</span>
+        </div>
+        ${preview}
+        <div class="frame-card-body">
+          <div class="small muted">${esc(row.filename)} · ${esc(remoteText)}</div>
+          ${source}
+          ${err ? `<div class="small frame-error">${esc(err)}</div>` : ''}
+          <div class="frame-card-actions">
+            <button class="btn small" type="button" data-action="frame-reselect" data-date="${esc(row.date)}" ${actionDisabled}>重新选片</button>
+            ${binBtn}
+          </div>
+        </div>
+      </article>`;
+    }).join('');
+    const stateText = frameStateLine(st);
+    contentEl().innerHTML = `
+      <div class="card" id="frame-settings">
+        <div class="card-head">
+          <h3>电子相框 · Waveshare 7.3" 6 色（480×800）</h3>
+          <div class="form-row">
+            <button class="btn small" type="button" id="frame-refresh">刷新</button>
+            <button class="btn small primary" type="button" id="frame-save">保存</button>
+          </div>
+        </div>
+        <p class="hint" style="margin-top:0">每天 0 点（Asia/Shanghai）清理今天之前的日期文件并补齐未来 ${esc(String(st.days || 30))} 天；每个日期生成一个 <code>YYYY-MM-DD.bin</code>。选片规则沿用 InkTime“历史上的今天”，先选 5 张再随机 1 张；裁剪后由 AI 复查，必要时按 AI 要求重裁一次。成品为 Waveshare E6 4bpp（192,000 字节，黑白黄红蓝绿）。<code>今日留白.bin</code> 永不删除。</p>
+        ${st.webdav_configured ? '' : '<div class="alert err">尚未配置坚果云 WebDAV；请先填写地址、账号和应用密码，再开启自动选片。</div>'}
+        ${st.webdav_configured && st.remote_error ? `<div class="alert err">WebDAV 检查失败：${esc(st.remote_error)}</div>` : ''}
+        ${st.remote_error ? '' : `<div class="small muted">${st.blank_present ? '云端已存在 今日留白.bin' : '云端未找到 今日留白.bin（不会自动删除；请确认已上传）'}</div>`}
+        <form id="form-frame" class="settings-grid" style="margin-top:14px">
+          <label class="check span-3"><input type="checkbox" name="enabled" ${f.enabled ? 'checked' : ''}> 开启每日自动选片（每天 0 点清理过期并补齐未来日期）</label>
+          <label>回忆分阈值（只选大于该值；InkTime 默认 70）<input type="number" name="memory_threshold" min="0" max="100" step="0.1" value="${esc(f.memory_threshold)}"></label>
+          <label>坚果云 WebDAV 地址 <input name="webdav_url" value="${esc(f.webdav_url || '')}" placeholder="https://dav.jianguoyun.com/dav/"></label>
+          <label>数据目录（WebDAV 内路径）<input name="webdav_directory" value="${esc(f.webdav_directory || '')}" placeholder="/InkPick"></label>
+          <label>坚果云账号（登录邮箱）<input name="webdav_username" autocomplete="username" value="${esc(f.webdav_username || '')}" placeholder="you@example.com"></label>
+          <label>应用密码（不是登录密码）<input type="password" name="webdav_password" autocomplete="new-password" value="" placeholder="${f.webdav_password_set ? '已设置，留空不修改' : '坚果云 WebDAV 应用密码'}"></label>
+          <div class="span-3 small muted">坚果云应用密码在坚果云网页“账户信息 → 安全选项 → 第三方应用管理”中生成；WebDAV 地址通常为 <code>https://dav.jianguoyun.com/dav/</code>。密码不会在接口中回显。</div>
+          <details class="span-3">
+            <summary>高级选项（自动选片数量 / 未来天数 / 抖动 / 字体）</summary>
+            <div class="settings-grid" style="margin-top:10px">
+              <label>每轮候选照片数（InkTime 默认 5）<input type="number" name="candidate_count" min="1" max="20" value="${esc(f.candidate_count)}"></label>
+              <label>未来覆盖天数（含今天，默认 30）<input type="number" name="days_ahead" min="1" max="60" value="${esc(f.days_ahead)}"></label>
+              <label>DBS 观看距离（厘米）<input type="number" name="viewing_distance_cm" min="20" max="500" value="${esc(f.viewing_distance_cm)}"></label>
+              <label class="check"><input type="checkbox" name="dither_dbs" ${f.dither_dbs !== false ? 'checked' : ''}> 启用 DBS 精修（更慢，画质更好）</label>
+              <label class="span-2">字体文件路径（留空=内置 Noto Serif CJK）<input name="font_path" value="${esc(f.font_path || '')}" placeholder="留空自动选择"></label>
+            </div>
+            <div class="small muted" style="margin-top:8px">抖动使用实测的 Waveshare 7.3" Spectra 6 调色板，OKLab 匹配、Burkes 初始误差扩散 + DBS 精修；文字和留白区域保持纯色。</div>
+          </details>
+        </form>
+        <div class="frame-toolbar">
+          <button class="btn small primary" type="button" id="frame-run">立即补齐未来 ${esc(String(st.days || 30))} 天</button>
+          <span class="small muted" id="frame-state-line">${esc(stateText)}</span>
+        </div>
+        <div class="small muted" style="margin-top:6px">“重新选片”会先保存上方设置，再重新随机选片并替换坚果云对应日期文件；如果失败，云端旧文件保留。</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>未来 ${esc(String(st.days || 30))} 天成品</h3>
+          <div class="small muted">${esc(st.today || '')} 起 · ${running ? '后台任务运行中' : '可逐日重新选片'}</div>
+        </div>
+        ${cards ? `<div class="frame-grid">${cards}</div>` : '<div class="empty-state">还没有未来日期，请检查设置。</div>'}
+      </div>`;
+    const form = document.getElementById('form-frame');
+    const saveForm = async () => {
+      await saveSection('photo_frame', collectBySpec(form, SETTING_SPECS.photo_frame));
+    };
+    const saveAndRun = async (path, body, message) => {
+      try {
+        await saveForm();
+        await api(path, { method: 'POST', body: body || {} });
+        toast(message);
+        await renderFrame();
+        ensureFramePolling();
+      } catch (e) {
+        toast(e.message, 'err');
+      }
+    };
+    document.getElementById('frame-save').addEventListener('click', async () => {
+      try { await saveForm(); await renderFrame(); } catch (e) { toast(e.message, 'err'); }
+    });
+    document.getElementById('frame-refresh').addEventListener('click', () => renderFrame());
+    document.getElementById('frame-run').addEventListener('click', () => {
+      saveAndRun('/api/inkframe/run', {}, '已开始检查并补齐未来日期');
+    });
+    $$('[data-action="frame-reselect"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        btn.disabled = true;
+        saveAndRun('/api/inkframe/reselect', { date: btn.dataset.date }, `已开始重新选片 ${btn.dataset.date}`);
+      });
+    });
+    if (running) ensureFramePolling();
+  } catch (e) {
+    contentEl().innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+  }
+}
+
+async function pollFrameStatus() {
+  try {
+    const st = await api('/api/inkframe/status');
+    const line = document.getElementById('frame-state-line');
+    if (line) line.textContent = frameStateLine(st);
+    if (!(st.state && st.state.running)) {
+      if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+      await renderFrame();
+    }
+  } catch (e) {
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    const line = document.getElementById('frame-state-line');
+    if (line) line.textContent = `状态刷新失败：${e.message}`;
+  }
+}
+
+function ensureFramePolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(pollFrameStatus, 2000);
+}
+
+actions['frame-view'] = (el) => {
+  const url = el.dataset.url || el.getAttribute('src') || '';
+  if (!url) return;
+  openModal(el.dataset.title || '相框预览', `<div class="frame-lightbox">
+    <img src="${esc(url)}" alt="${esc(el.dataset.title || '相框预览')}">
+    <div class="small muted">480×800 · Waveshare E6 4bpp（192,000 字节）最终抖动预览</div>
+  </div>`, { size: 'wide' });
+};
+
+/* =========================================================================
  * 日志
  * ========================================================================= */
 
@@ -2238,6 +2430,7 @@ const routes = {
   channels: { title: '模型渠道', sub: '服务商与模型 API 配置', render: renderChannels },
   prompts: { title: '打分与文案', sub: '打分标准、一句话标准与各项参数', render: renderPrompts },
   tasks: { title: '任务与调度', sub: '全量 / 增量分析、队列与定时任务', render: renderTasks },
+  frame: { title: '电子相框', sub: '7.3 寸六色墨水屏选片、预览与坚果云同步', render: renderFrame },
   gallery: { title: '照片图库', sub: '查看已打分与已写文案的照片', render: renderGallery },
   faces: { title: '人脸管理', sub: '本地人脸识别、人物聚合、标签与关系', render: renderFaces },
   database: { title: '数据库与系统', sub: '连接检测、运行环境与数据统计', render: renderDatabase },

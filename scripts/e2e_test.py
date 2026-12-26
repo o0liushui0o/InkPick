@@ -7,12 +7,15 @@ stops/starts the database container to test connectivity detection.
 
   docker run -d --name inkpick-mock-vlm --network inkpick-net \
       -v "$(pwd)/scripts:/scripts:ro" python:3.12-slim python /scripts/mock_vlm.py
+  docker run -d --name inkpick-mock-webdav --network inkpick-net -p 127.0.0.1:18081:8080 \
+      -v "$(pwd)/scripts:/scripts:ro" python:3.12-slim python /scripts/mock_webdav.py
   # /albums inside the app is read-only: generate fixtures through a one-off
   # container into the host ./albums directory
   docker run --rm --entrypoint python -v "$(pwd)/albums:/out" inkpick:latest \
       /app/scripts/make_test_images.py /out
   python scripts/e2e_test.py --base http://localhost:8765 \
-      --mock http://inkpick-mock-vlm:18080/v1/chat/completions --albums-host ./albums
+      --mock http://inkpick-mock-vlm:18080/v1/chat/completions --albums-host ./albums \
+      --webdav-host http://127.0.0.1:18081/dav/InkPick
 
 The face-recognition checks require the deterministic mock engine:
   echo INKPICK_FACE_MOCK=1 >> .env    # 测试栈临时开启；正式部署请保持 0
@@ -32,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, timedelta
 from pathlib import Path
 
 BASE = "http://localhost:8765"
@@ -40,6 +44,7 @@ ALBUMS_HOST = "./albums"
 DB_CONTAINER = "inkpick-db"
 APP_CONTAINER = "inkpick"
 DOCKER = "docker"
+WEBDAV_HOST = "http://127.0.0.1:18081/dav/InkPick"
 
 PASSED = 0
 
@@ -90,6 +95,16 @@ def run_job(kind: str, album_ids=None, options=None, timeout: float = 300) -> tu
     return job, logs
 
 
+def webdav_get(name: str, timeout: float = 30) -> tuple[int, bytes]:
+    url = WEBDAV_HOST.rstrip("/") + "/" + urllib.parse.quote(name, safe="")
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
 def get_photos(params: str = "") -> dict:
     code, d = api("/api/photos?" + params)
     ok(code == 200, f"GET /api/photos?{params}")
@@ -97,7 +112,7 @@ def get_photos(params: str = "") -> dict:
 
 
 def main() -> None:
-    global BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, APP_CONTAINER, DOCKER
+    global BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, APP_CONTAINER, DOCKER, WEBDAV_HOST
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--mock", default=MOCK)
@@ -105,9 +120,10 @@ def main() -> None:
     ap.add_argument("--db-container", default=DB_CONTAINER)
     ap.add_argument("--app-container", default=APP_CONTAINER)
     ap.add_argument("--docker", default=DOCKER, help="docker 命令或 docker.cmd 路径")
+    ap.add_argument("--webdav-host", default=WEBDAV_HOST, help="mock WebDAV 的宿主机 URL")
     args = ap.parse_args()
-    BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, APP_CONTAINER, DOCKER = (
-        args.base, args.mock, args.albums_host, args.db_container, args.app_container, args.docker
+    BASE, MOCK, ALBUMS_HOST, DB_CONTAINER, APP_CONTAINER, DOCKER, WEBDAV_HOST = (
+        args.base, args.mock, args.albums_host, args.db_container, args.app_container, args.docker, args.webdav_host
     )
 
     # 1. health / db
@@ -530,6 +546,146 @@ def main() -> None:
         "restore model pack after manual download test",
     )
 
+    # 15c. picture frame: WebDAV, daily fill, reselect and scheduler
+    docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER
+    today = date.today()
+    today_s = today.isoformat()
+    target_md = today.strftime("%m-%d")
+    # Make family1 the only photo matching today's month-day, so the first run
+    # must pick it for today's display date (ordinary month-day rule).
+    psql_sql = (
+        f"UPDATE photos SET exif_date='2024-{target_md}', memory_score=99 "
+        "WHERE filename='family1.jpg';"
+    )
+    cp = subprocess.run(
+        f'{docker_cmd} exec {DB_CONTAINER} psql -U inkpick -d inkpick -v ON_ERROR_STOP=1 -c "{psql_sql}"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0, f"prepare frame selection fixture: {cp.stderr[:200]}")
+    code, d = api("/api/settings")
+    pf0 = (d.get("settings") or {}).get("photo_frame") or {}
+    ok(
+        code == 200 and pf0.get("enabled") is False and pf0.get("memory_threshold") == 70.0
+        and pf0.get("webdav_url") == "https://dav.jianguoyun.com/dav/",
+        "photo frame defaults: disabled, threshold 70, Nutstore URL",
+    )
+    code, d = api("/api/settings/photo_frame", "PUT", {"webdav_url": "ftp://invalid"})
+    ok(code == 400, "invalid photo frame WebDAV URL rejected")
+    code, d = api("/api/settings/photo_frame", "PUT", {
+        "enabled": False,
+        "memory_threshold": 70,
+        "candidate_count": 5,
+        "days_ahead": 30,
+        "webdav_url": "http://inkpick-mock-webdav:8080/dav/",
+        "webdav_username": "e2e@example.com",
+        "webdav_password": "nutstore-app-secret",
+        "webdav_directory": "/InkPick",
+        "viewing_distance_cm": 100,
+        "dither_dbs": True,
+    })
+    pf = (d.get("settings") or {}) if code == 200 else {}
+    ok(
+        code == 200 and pf.get("webdav_password") == "" and pf.get("webdav_password_set") is True,
+        "photo frame WebDAV configured and password masked",
+    )
+    code, ov = api("/api/overview")
+    ov_pf = (ov.get("settings") or {}).get("photo_frame") or {} if code == 200 else {}
+    ok(
+        code == 200 and ov_pf.get("webdav_password") == "" and ov_pf.get("webdav_password_set") is True,
+        "overview does not leak the WebDAV password",
+    )
+    code, d = api("/api/settings/photo_frame", "PUT", {"webdav_password": ""})
+    ok(code == 200 and (d.get("settings") or {}).get("webdav_password_set") is True, "blank password keeps saved WebDAV secret")
+    code, d = api("/api/settings/photo_frame", "PUT", {"webdav_password": "nutstore-app-secret"})
+    ok(code == 200, "restore WebDAV secret after blank-password test")
+
+    code, d = api("/api/inkframe/run", "POST", {})
+    ok(code == 202, "frame future-30-days fill queued")
+    frame_status = None
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        code, d = api("/api/inkframe/status", timeout=60)
+        if code == 200:
+            frame_status = d
+            state = d.get("state") or {}
+            if not state.get("running") and state.get("last_success_date") == today_s:
+                break
+            if not state.get("running") and state.get("last_error"):
+                raise AssertionError(f"frame fill failed: {state.get('last_error')}")
+        time.sleep(1)
+    else:
+        raise AssertionError("frame future-30-days fill did not finish in 300s")
+    ok(frame_status is not None and len(frame_status.get("dates") or []) == 30, "frame status exposes 30 future dates")
+    dates = frame_status.get("dates") or []
+    ok(
+        all(row.get("local") for row in dates)
+        and all(row.get("remote") and row["remote"].get("size_ok") for row in dates),
+        "all 30 date files generated and uploaded with 192000 bytes",
+    )
+    today_row = dates[0]
+    ok(
+        today_row.get("local", {}).get("photo_filename") == "family1.jpg",
+        "InkTime month-day selection uses the matching high-memory photo",
+    )
+    ok(frame_status.get("blank_present") is True, "今日留白.bin preserved in the WebDAV directory")
+    code, png = api(f"/api/inkframe/preview/{today_s}.png")
+    ok(code == 200 and isinstance(png, bytes) and png.startswith(b"\x89PNG\r\n\x1a\n"), "frame preview PNG is available")
+    code, bin_data = api(f"/api/inkframe/bin/{today_s}.bin")
+    ok(code == 200 and isinstance(bin_data, bytes) and len(bin_data) == 192000, "frame .bin is 192000 bytes")
+    code, blank = webdav_get("今日留白.bin")
+    ok(code == 200 and len(blank) == 192000, "remote 今日留白.bin exists")
+    code, _ = webdav_get("2000-01-01.bin")
+    ok(code == 404, "daily cleanup deleted expired date file")
+    code, remote_bin = webdav_get(f"{today_s}.bin")
+    ok(code == 200 and len(remote_bin) == 192000, "remote today .bin exists with full size")
+    nibbles = set()
+    for b in remote_bin[:20000]:
+        nibbles.add(b >> 4)
+        nibbles.add(b & 0x0F)
+    ok(nibbles <= {0, 1, 2, 3, 5, 6}, "4bpp .bin uses only E6 palette nibbles")
+    before_pick = dict(today_row.get("local") or {})
+    code, d = api("/api/inkframe/reselect", "POST", {"date": today_s})
+    ok(code == 202, "frame reselect for one date queued")
+    changed = False
+    last_st = None
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        code, last_st = api("/api/inkframe/status", timeout=60)
+        row = (last_st.get("dates") or [None])[0] if code == 200 else None
+        if row and row.get("local") and row["local"].get("updated_at") != before_pick.get("updated_at"):
+            changed = True
+            break
+        if code == 200 and not (last_st.get("state") or {}).get("running") and (last_st.get("state") or {}).get("last_error"):
+            raise AssertionError(f"frame reselect failed: {last_st['state'].get('last_error')}")
+        time.sleep(1)
+    ok(changed, "reselect generates a fresh local result for that date")
+    new_pick = (last_st.get("dates") or [{}])[0].get("local") or {}
+    ok(new_pick.get("photo_id") != before_pick.get("photo_id"), "reselect replaces the old photo with a different one")
+    code, remote_bin2 = webdav_get(f"{today_s}.bin")
+    ok(code == 200 and len(remote_bin2) == 192000 and remote_bin2 != remote_bin, "reselect overwrites the Nutstore date file")
+
+    # Scheduler: enabling the feature after clearing the day marker should
+    # enqueue a daily fill automatically (the real deployment fires at 00:00).
+    code, d = api("/api/settings/photo_frame", "PUT", {"enabled": True})
+    ok(code == 200 and (d.get("settings") or {}).get("enabled") is True, "enable photo frame auto schedule")
+    cp = subprocess.run(
+        f'{docker_cmd} exec {DB_CONTAINER} psql -U inkpick -d inkpick -v ON_ERROR_STOP=1 '
+        f'-c "DELETE FROM frame_state WHERE key IN (\'last_success_date\',\'last_attempt_at\');"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0, "reset frame scheduler marker for auto-run test")
+    auto_ok = False
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        code, st = api("/api/inkframe/status", timeout=60)
+        state = (st.get("state") or {}) if code == 200 else {}
+        if state.get("last_success_date") == today_s:
+            auto_ok = True
+            break
+        time.sleep(1)
+    ok(auto_ok, "photo frame scheduler auto-runs the daily check after enabling")
+    api("/api/settings/photo_frame", "PUT", {"enabled": False})
+
     # 16. DB down/up detection
     docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER
     subprocess.run(f"{docker_cmd} stop {DB_CONTAINER}", shell=True, check=True, capture_output=True)
@@ -619,6 +775,8 @@ def main() -> None:
     ok(code == 200 and isinstance(d.get("persons"), list), "persons table available after migration")
     code, d = api("/api/photos?face_status=done&page_size=1")
     ok(code == 200, "photos face_status column available after migration")
+    code, d = api("/api/inkframe/status")
+    ok(code == 200 and len(d.get("dates") or []) == 30, "frame state/tables available after legacy migration")
 
     print(f"\nALL PASSED ({PASSED} checks)", flush=True)
 

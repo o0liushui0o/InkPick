@@ -67,6 +67,8 @@ class Handler(BaseHTTPRequestHandler):
                 user_text += _message_text(m)
         if "图像识别测试" in system or "只回复两个字" in user_text:
             content = "正常"
+        elif "裁剪质检" in system or "裁剪结果" in user_text:
+            content = json.dumps({"ok": True, "reason": "测试通过：主要人物完整", "crop": None}, ensure_ascii=False)
         elif "memory_score" in system:
             has_face_context = "已识别人物" in user_text
             if has_face_context:

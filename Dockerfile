@@ -18,7 +18,7 @@ RUN set -eux; \
         /etc/apt/sources.list.d/debian.sources; \
     fi; \
     apt-get update; \
-    apt-get install -y --no-install-recommends libimage-exiftool-perl tzdata libgl1 libglib2.0-0; \
+    apt-get install -y --no-install-recommends libimage-exiftool-perl tzdata libgl1 libglib2.0-0 fonts-noto-cjk; \
     ln -snf /usr/share/zoneinfo/$TZ /etc/localtime; \
     echo $TZ > /etc/timezone; \
     rm -rf /var/lib/apt/lists/*

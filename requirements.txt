@@ -12,3 +12,4 @@ opencv-python==5.1.0.95
 scipy==1.18.1
 scikit-image==0.26.0
 insightface==2.2
+epaper-dithering==7.1.0
