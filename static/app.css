@@ -305,6 +305,32 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
 .stat-mini { border: 1px solid var(--border-soft); border-radius: 9px; padding: 9px 11px; background: var(--panel-2); }
 .stat-mini .v { font-size: 18px; font-weight: 700; }
 .stat-mini .k { color: var(--muted); font-size: 11.5px; }
+.prompt-preview {
+  border: 1px solid var(--border-soft); border-radius: 9px; padding: 10px 12px;
+  background: var(--panel-2); color: var(--text-2); font-size: 12.5px; line-height: 1.6;
+  white-space: pre-wrap; word-break: break-word; max-height: 5.2em; overflow: hidden;
+  position: relative;
+}
+.prompt-preview::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1.6em;
+  background: linear-gradient(transparent, var(--panel-2));
+}
+.summary-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.summary-chips span {
+  display: inline-flex; align-items: baseline; gap: 6px; padding: 4px 10px;
+  border: 1px solid var(--border-soft); border-radius: 999px; background: var(--panel-2);
+  font-size: 12.5px; white-space: nowrap;
+}
+.summary-chips b { color: var(--muted); font-weight: 600; }
+.log-mode-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin: 10px 0 0; padding: 10px 12px; border: 1px solid var(--border-soft);
+  border-radius: 10px; background: var(--panel-2);
+}
+.log-mode-bar .switch-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+.log-mode-bar .switch-label input { width: auto; }
+.log-mode-bar .mode-caption { font-size: 12.5px; }
+pre.log-pre.simple { font-family: inherit; font-size: 13px; white-space: pre-wrap; }
 
 pre.json-pre, pre.log-pre {
   background: var(--code-bg); border: 1px solid var(--border-soft); border-radius: 10px;

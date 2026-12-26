@@ -6,14 +6,18 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
+import urllib.parse
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import numpy as np
 import psutil
+import requests
 from PIL import Image, ImageOps
 from psycopg2.extras import Json, RealDictCursor
 
@@ -176,12 +180,122 @@ def _patch_onnxruntime_threads(threads: int) -> None:
         logger.warning("无法限制 ONNX Runtime 线程数，将使用默认线程设置", exc_info=True)
 
 
+def _safe_proxy_label(proxy_url: str) -> str:
+    if not proxy_url:
+        return "直连"
+    try:
+        parsed = urllib.parse.urlsplit(proxy_url)
+        host = parsed.hostname or ""
+        if not host:
+            return "已配置代理"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{host}{port}"
+    except Exception:
+        return "已配置代理"
+
+
+def _ensure_face_model_pack(pack: str, proxy_url: str = "") -> Path:
+    """Download the InsightFace model pack ourselves so a proxy can be used.
+
+    InsightFace's downloader calls requests without proxy options. We download
+    to the same location before FaceAnalysis initializes, then FaceAnalysis
+    finds the extracted folder and skips its own download. The proxy setting
+    is only applied to this model download, not to VLM API requests.
+    """
+    root = config.FACE_MODEL_DIR
+    models_dir = root / "models"
+    pack_dir = models_dir / pack
+    if pack_dir.exists():
+        if pack_dir.is_dir() and any(pack_dir.rglob("*.onnx")):
+            return pack_dir
+        if pack_dir.is_dir():
+            shutil.rmtree(pack_dir, ignore_errors=True)
+        else:
+            pack_dir.unlink()
+    try:
+        from insightface.utils import storage
+
+        url = storage.model_zoo_download_url(f"{pack}.zip")
+    except Exception:
+        url = f"https://github.com/deepinsight/insightface/releases/download/model-zoo/{pack}.zip"
+    proxy = (proxy_url or "").strip()
+    if proxy and "://" not in proxy:
+        proxy = "http://" + proxy
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    models_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = models_dir / f"{pack}.zip"
+    part_path = models_dir / f"{pack}.zip.part"
+    tmp_dir = models_dir / f"{pack}.tmp-{uuid.uuid4().hex}"
+    logger.info(
+        "开始下载人脸模型：%s（%s，%s）", pack, _safe_proxy_label(proxy), url
+    )
+    try:
+        with requests.get(
+            url,
+            stream=True,
+            timeout=(20, 300),
+            proxies=proxies,
+            headers={"User-Agent": "InkPick"},
+        ) as response:
+            response.raise_for_status()
+            total = int(response.headers.get("content-length") or 0)
+            done = 0
+            last_pct = -1
+            with part_path.open("wb") as fh:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        pct = int(done * 100 / total)
+                        if pct >= last_pct + 10:
+                            last_pct = pct
+                            logger.info("人脸模型下载中：%s %s%%", pack, min(pct, 100))
+        os.replace(part_path, zip_path)
+        tmp_dir.mkdir(parents=True, exist_ok=False)
+        pack_root = tmp_dir.resolve()
+        with zipfile.ZipFile(zip_path) as zf:
+            for info in zf.infolist():
+                target = (tmp_dir / info.filename).resolve()
+                target.relative_to(pack_root)  # reject zip entries escaping the directory
+            zf.extractall(tmp_dir)
+        if pack_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, pack_dir)
+        if not any(pack_dir.rglob("*.onnx")):
+            raise RuntimeError("模型包解压后未找到 ONNX 文件")
+        try:
+            zip_path.unlink()
+        except OSError:
+            pass
+        logger.info("人脸模型下载完成：%s", pack)
+        return pack_dir
+    except Exception as exc:
+        try:
+            part_path.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.warning("人脸模型下载失败：%s（%s）", pack, exc)
+        raise
+
+
 class InsightFaceEngine:
-    def __init__(self, model_pack: str, det_size: int, det_thresh: float, threads: int):
+    def __init__(
+        self,
+        model_pack: str,
+        det_size: int,
+        det_thresh: float,
+        threads: int,
+        download_proxy: str = "",
+    ):
         self.model_pack = model_pack
         self.det_size = int(det_size)
         self.det_thresh = float(det_thresh)
         self.threads = max(1, int(threads))
+        self.download_proxy = str(download_proxy or "").strip()
         self.app = None
 
     def load(self) -> None:
@@ -198,6 +312,7 @@ class InsightFaceEngine:
         from insightface.app import FaceAnalysis
 
         config.FACE_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        _ensure_face_model_pack(self.model_pack, self.download_proxy)
         self.app = FaceAnalysis(
             name=self.model_pack,
             root=str(config.FACE_MODEL_DIR),
@@ -1124,6 +1239,7 @@ class FaceManager:
             det_size=int(settings.get("det_size") or 640),
             det_thresh=float(settings.get("det_score_threshold") or 0.5),
             threads=int(settings.get("threads") or 1),
+            download_proxy=str(settings.get("download_proxy") or ""),
         )
 
     def _drop_engine(self) -> None:

@@ -60,6 +60,7 @@ DEFAULT_SETTINGS: dict = {
         "enabled": False,
         "require_before_analysis": False,
         "model_pack": "buffalo_l",
+        "download_proxy": "",
         "match_threshold": 0.42,
         "cluster_threshold": 0.38,
         "det_size": 640,

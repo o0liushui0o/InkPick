@@ -12,6 +12,7 @@ import secrets
 import socket
 import threading
 import time
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -320,6 +321,16 @@ def _validate_section(section: str, payload: dict) -> dict:
             raise ValueError("det_size 需要在 320~1280 之间")
         if float(value.get("cluster_threshold") or 0) > 0.95 or float(value.get("match_threshold") or 0) > 0.95:
             raise ValueError("人脸匹配/聚合阈值需要在 0.1~0.95 之间")
+        proxy = str(value.get("download_proxy") or "").strip()
+        if proxy:
+            if "://" not in proxy:
+                proxy = "http://" + proxy
+            if not re.match(r"^https?://", proxy, re.IGNORECASE):
+                raise ValueError("模型下载代理仅支持 http:// 或 https:// 地址")
+            parsed = urllib.parse.urlparse(proxy)
+            if not parsed.hostname or not parsed.port:
+                raise ValueError("模型下载代理格式应为 http://主机:端口，例如 http://host.docker.internal:7890")
+            value["download_proxy"] = proxy
     return value
 
 
@@ -1504,6 +1515,90 @@ def api_system():
     )
 
 
+_LOG_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ (\w+) \[([^\]]+)\] (.*)$"
+)
+
+
+def _simple_log_message(message: str, technical: bool = False) -> str:
+    msg = str(message or "").strip()
+    job_match = re.match(r"^\[job (\d+)\]\s*(.*)$", msg, re.S)
+    if job_match:
+        msg = f"任务 #{job_match.group(1)}：{job_match.group(2)}"
+    replacements = [
+        (r"^(.*?)渠道 (.+?) 失败（冷却 ([0-9.]+)s）：.*$", r"\1AI 渠道「\2」调用失败，已自动尝试下一个渠道（冷却 \3 秒）"),
+        (r"^所有 (\d+) 个渠道均请求失败（最后错误：.*）$", "所有 AI 渠道都调用失败，请检查模型渠道的 API 设置"),
+        (r"^待处理 (\d+) 张，并发 (\d+)，候选渠道 (\d+) 个$", r"准备分析 \1 张照片（并发 \2，可用 AI 渠道 \3 个）"),
+        (r"^database schema ready \(attempt \d+\)$", "数据库结构已就绪"),
+        (r"^waiting for database \(\d+/30\):.*$", "数据库还没准备好，正在等待重试"),
+        (r"^database not ready after retries; app will keep serving health check failures$", "数据库连接失败，程序会继续重试"),
+        (r"^job manager, scheduler and face manager started$", "后台任务、定时调度和人脸识别服务已启动"),
+        (r"^web console login success$", "已登录 Web 控制台"),
+        (r"^album (\d+) deleted \(with its photo records\)$", r"已删除相册 #\1 及其照片记录"),
+        (r"^scheduler queued incremental job (\d+)$", r"定时增量任务 #\1 已加入队列"),
+        (r"^scheduler queued daily full job (\d+)$", r"每日全量任务 #\1 已加入队列"),
+        (r"^InkPick (.+) started \((.*)\)$", r"InkPick \1 已启动，相册目录：\2"),
+        (r"^加载人脸模型：pack=(\S+) det_size=(\d+) threads=(\d+)（首次启用需要下载模型）$", r"正在加载人脸模型：\1（线程 \3；首次启用需要下载模型）"),
+        (r"^开始下载人脸模型：(.+)（(直连|已配置代理|[^，]+)，https?://.*）$", r"开始下载人脸模型：\1（\2）"),
+        (r"^unhandled exception on (.+)$", r"接口 \1 处理出错（详情请切换到调试模式）"),
+        (r"^face manager error$", "人脸识别后台出错（详情请切换到调试模式）"),
+        (r"^scheduler tick failed$", "定时调度检查出错（详情请切换到调试模式）"),
+        (r"^job (\d+) crashed$", r"任务 #\1 异常中断（详情请切换到调试模式）"),
+        (r"^overview query failed$", "概览统计读取失败（详情请切换到调试模式）"),
+        (r"^overview face counts failed$", "概览人脸统计读取失败（详情请切换到调试模式）"),
+        (r"^recover[_ ]orphans failed$", "启动恢复未完成任务失败（详情请切换到调试模式）"),
+        (r"^failed to write job log$", "任务日志写入失败（详情请切换到调试模式）"),
+        (r"^failed to update job (\d+)$", r"任务 #\1 状态更新失败（详情请切换到调试模式）"),
+        (r"^failed to mark photo (\d+) failed$", r"照片 #\1 失败状态记录失败（详情请切换到调试模式）"),
+        (r"^job manager: claim failed$", "任务队列读取失败（详情请切换到调试模式）"),
+        (r"^failed to record incremental run time$", "增量任务运行时间记录失败（详情请切换到调试模式）"),
+        (r"^failed to finish job (\d+)$", r"任务 #\1 结束状态记录失败（详情请切换到调试模式）"),
+        (r"^failed to load face index$", "人脸索引加载失败（详情请切换到调试模式）"),
+        (r"^failed to build face context for photo (\d+)$", r"照片 #\1 的人脸上下文读取失败（详情请切换到调试模式）"),
+        (r"^failed to recover face processing status$", "恢复人脸识别任务状态失败（详情请切换到调试模式）"),
+        (r"^failed to mark face status for photo (\d+)$", r"照片 #\1 的人脸状态记录失败（详情请切换到调试模式）"),
+        (r"^failed to get face counts$", "人脸统计读取失败（详情请切换到调试模式）"),
+        (r"^failed to check pending face photos$", "检查待识别人脸失败（详情请切换到调试模式）"),
+        (r"^failed to remove face thumbnail (.+)$", "清理人脸缩略图失败（详情请切换到调试模式）"),
+        (r"^failed to read face status for photo (\d+)$", r"读取照片 #\1 的人脸状态失败（详情请切换到调试模式）"),
+    ]
+    for pattern, replacement in replacements:
+        new = re.sub(pattern, replacement, msg)
+        if new != msg:
+            msg = new
+            break
+    if technical and re.search(r"[A-Za-z]{4,}", msg) and not re.search(r"[\u4e00-\u9fff]", msg):
+        return "程序内部出现错误（详情请切换到调试模式）"
+    return msg
+
+
+def _simple_log_lines(raw_lines: list[str]) -> list[str]:
+    records: list[dict] = []
+    for line in raw_lines:
+        match = _LOG_LINE_RE.match(line)
+        if match:
+            records.append(
+                {
+                    "time": match.group(1),
+                    "level": match.group(2).upper(),
+                    "name": match.group(3),
+                    "message": match.group(4),
+                    "extra": [],
+                }
+            )
+        elif records:
+            records[-1]["extra"].append(line)
+    output: list[str] = []
+    for rec in records:
+        if rec["level"] == "DEBUG":
+            continue
+        technical = bool(rec["extra"])
+        msg = _simple_log_message(rec["message"], technical)
+        prefix = "✖ " if rec["level"] in ("ERROR", "CRITICAL") else "⚠ " if rec["level"] == "WARNING" else ""
+        output.append(f"{rec['time']}  {prefix}{msg}")
+    return output
+
+
 @app.get("/api/logs")
 def api_logs():
     try:
@@ -1511,6 +1606,8 @@ def api_logs():
     except Exception:
         lines = 200
     lines = max(1, min(5000, lines))
+    mode = str(request.args.get("mode") or "simple").strip().lower()
+    debug = mode in ("debug", "full", "raw", "1", "true")
     path = config.LOG_FILE
     content = ""
     if path.exists():
@@ -1518,12 +1615,22 @@ def api_logs():
             with path.open("rb") as f:
                 f.seek(0, os.SEEK_END)
                 size = f.tell()
-                f.seek(max(0, size - 512 * 1024))
+                f.seek(max(0, size - 1024 * 1024))
                 content = f.read().decode("utf-8", errors="replace")
         except Exception:
             content = ""
-    all_lines = content.splitlines()[-lines:]
-    return jsonify(lines=all_lines, file=str(path), count=len(all_lines))
+    all_lines = content.splitlines()
+    if debug:
+        result = all_lines[-lines:]
+    else:
+        result = _simple_log_lines(all_lines)[-lines:]
+    return jsonify(
+        lines=result,
+        mode="debug" if debug else "simple",
+        file=str(path),
+        count=len(result),
+        raw_count=len(all_lines),
+    )
 
 
 @app.get("/api/logs/download")

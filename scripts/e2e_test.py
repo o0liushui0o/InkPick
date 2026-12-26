@@ -355,6 +355,15 @@ def main() -> None:
         "enabled": True, "require_before_analysis": False, "resource_guard_enabled": False,
     })
     ok(code == 200 and d["settings"]["enabled"] is True, "enable face recognition")
+    code, d = api("/api/settings/face", "PUT", {"download_proxy": "127.0.0.1:7890"})
+    ok(
+        code == 200 and d["settings"].get("download_proxy") == "http://127.0.0.1:7890",
+        "face model download proxy normalizes host:port",
+    )
+    code, d = api("/api/settings/face", "PUT", {"download_proxy": "ftp://127.0.0.1:7890"})
+    ok(code == 400, "invalid face model download proxy rejected")
+    code, d = api("/api/settings/face", "PUT", {"download_proxy": ""})
+    ok(code == 200 and d["settings"].get("download_proxy") == "", "face model download proxy cleared")
 
     def wait_face_done(expected_done: int, timeout: float = 90) -> dict:
         deadline2 = time.time() + timeout
@@ -509,6 +518,20 @@ def main() -> None:
     ok(code == 200 and d["background_enabled"] is True, "system info ok")
     code, d = api("/api/logs?lines=50")
     ok(code == 200 and isinstance(d.get("lines"), list), "logs endpoint ok")
+    code, d = api("/api/logs?lines=100")
+    simple_lines = d.get("lines") or []
+    ok(code == 200 and d.get("mode") == "simple", "logs default to simple mode")
+    ok(
+        bool(simple_lines)
+        and not any(("Traceback" in line or " INFO [" in line) for line in simple_lines),
+        "simple logs hide raw tracebacks and logger metadata",
+    )
+    code, d = api("/api/logs?lines=100&mode=debug")
+    ok(
+        code == 200 and d.get("mode") == "debug"
+        and any("INFO [" in line or "ERROR [" in line or "WARNING [" in line for line in (d.get("lines") or [])),
+        "debug logs return raw lines",
+    )
 
     # 18. legacy schema migration: remove what 1.2 added while keeping old photos table
     legacy_sql = (

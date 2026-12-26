@@ -924,7 +924,7 @@ const SETTING_SPECS = {
   },
   scan: { extensions: 'list', skip_screenshots: 'bool', recursive: 'bool', exclude_patterns: 'list', cleanup_deleted: 'bool' },
   face: {
-    enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', match_threshold: 'number',
+    enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', download_proxy: 'text', match_threshold: 'number',
     cluster_threshold: 'number', det_size: 'number', det_score_threshold: 'number', min_face_size_px: 'number',
     max_faces_per_photo: 'number', image_max_edge: 'number', threads: 'number', max_attempts: 'number',
     resource_guard_enabled: 'bool', guard_resume_seconds: 'number', cpu_threshold_percent: 'number',
@@ -975,6 +975,118 @@ async function saveSection(section, values) {
   toast('设置已保存');
 }
 
+function promptPreviewHtml(prompts, kind) {
+  const system = String((kind === 'scoring' ? prompts.scoring_system : prompts.side_system) || '');
+  const user = String((kind === 'scoring' ? prompts.scoring_user : prompts.side_user) || '');
+  const preview = system.trim() || '（空）';
+  return `<div class="prompt-preview">${esc(truncate(preview, 420))}</div>
+    <div class="small muted" style="margin-top:6px">system ${system.length} 字 · user ${user.length} 字 · 点击右上角“编辑”打开完整内容</div>`;
+}
+
+function analysisSummaryHtml(a) {
+  const onOff = (v) => (v ? '开' : '关');
+  const items = [
+    ['并发线程', a.concurrency],
+    ['单次上限', a.batch_limit ? a.batch_limit : '不限'],
+    ['请求超时', `${a.timeout_sec}s`],
+    ['发送长边', a.vlm_max_long_edge ? `${a.vlm_max_long_edge}px` : '不缩放'],
+    ['JPEG 质量', a.jpeg_quality],
+    ['主分析温度', a.temperature_main],
+    ['文案温度', a.temperature_side],
+    ['一句话文案', `${onOff(a.side_caption_enabled)} / ${a.side_caption_max_tokens} tokens`],
+    ['失败重试', `${onOff(a.retry_failed)} / ${a.max_attempts} 次`],
+  ];
+  return `<div class="summary-chips">${items.map(([k, v]) => `<span><b>${esc(k)}</b>${esc(v)}</span>`).join('')}</div>`;
+}
+
+function analysisFieldsHtml(a) {
+  return `<label>并发线程数（1-32）<input type="number" name="concurrency" min="1" max="32" value="${esc(a.concurrency)}"></label>
+    <label>单次任务最多处理张数（0=不限）<input type="number" name="batch_limit" min="0" value="${esc(a.batch_limit)}"></label>
+    <label>请求超时（秒）<input type="number" name="timeout_sec" min="5" max="3600" value="${esc(a.timeout_sec)}"></label>
+    <label>失败渠道冷却（秒）<input type="number" name="failover_cooldown_sec" min="0" max="86400" value="${esc(a.failover_cooldown_sec)}"></label>
+    <label>发送前长边缩放（像素，0=不缩放）<input type="number" name="vlm_max_long_edge" min="0" max="20000" value="${esc(a.vlm_max_long_edge)}"></label>
+    <label>JPEG 质量（50-100）<input type="number" name="jpeg_quality" min="50" max="100" value="${esc(a.jpeg_quality)}"></label>
+    <label>主分析温度<input type="number" name="temperature_main" min="0" max="2" step="0.1" value="${esc(a.temperature_main)}"></label>
+    <label>一句话文案温度<input type="number" name="temperature_side" min="0" max="2" step="0.1" value="${esc(a.temperature_side)}"></label>
+    <label>一句话文案 max_tokens<input type="number" name="side_caption_max_tokens" min="1" max="4096" value="${esc(a.side_caption_max_tokens)}"></label>
+    <label>失败照片最大重试次数（增量）<input type="number" name="max_attempts" min="1" max="20" value="${esc(a.max_attempts)}"></label>
+    <label class="check"><input type="checkbox" name="side_caption_enabled" ${a.side_caption_enabled ? 'checked' : ''}> 启用一句话文案（第二次视觉模型调用）</label>
+    <label class="check"><input type="checkbox" name="retry_failed" ${a.retry_failed ? 'checked' : ''}> 增量分析时重试失败照片</label>`;
+}
+
+function openPromptEditor(kind) {
+  const prompts = (state.settings && state.settings.prompts) || {};
+  const defaults = (state.defaults && state.defaults.prompts) || {};
+  const isScoring = kind === 'scoring';
+  const fields = isScoring
+    ? [
+      { name: 'scoring_system', label: '打分 system 提示词（要求模型输出 JSON：caption / type / memory_score / beauty_score / reason）', rows: 22, counter: 'cnt-edit-scoring-system' },
+      { name: 'scoring_user', label: '打分 user 提示词（随图片一起发送）', rows: 4, counter: 'cnt-edit-scoring-user' },
+    ]
+    : [
+      { name: 'side_system', label: '文案 system 提示词', rows: 18, counter: 'cnt-edit-side-system' },
+      { name: 'side_user', label: '文案 user 提示词', rows: 4, counter: 'cnt-edit-side-user' },
+    ];
+  const html = `<form id="prompt-editor-form">
+    <p class="hint" style="margin-top:0">修改后点击底部“保存”，对后续分析生效。提示词可以自由改写或追加自定义规则。</p>
+    ${fields.map((f) => `<label style="display:block;margin-top:12px">${esc(f.label)}
+      <textarea name="${f.name}" rows="${f.rows}" data-counter="${f.counter}">${esc(prompts[f.name] || '')}</textarea>
+    </label><div class="small muted" id="${f.counter}" style="text-align:right"></div>`).join('')}
+  </form>`;
+  openModal(isScoring ? '编辑打分提示词' : '编辑一句话文案提示词', html, {
+    size: 'wide',
+    footer: `<button class="btn" type="button" id="prompt-editor-fill">填入内置默认</button>
+      <button class="btn" type="button" data-modal-close>取消</button>
+      <button class="btn primary" type="submit" form="prompt-editor-form">保存</button>`,
+    onMount: (overlay) => {
+      const form = overlay.querySelector('#prompt-editor-form');
+      form.addEventListener('input', updateCounters);
+      overlay.querySelector('#prompt-editor-fill').addEventListener('click', () => {
+        fields.forEach((f) => { form.elements[f.name].value = defaults[f.name] || ''; });
+        updateCounters();
+        toast('已填入内置默认（点击“保存”生效）');
+      });
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = {};
+        fields.forEach((f) => { body[f.name] = form.elements[f.name].value; });
+        try {
+          await saveSection('prompts', body);
+          closeModal();
+          await renderPrompts();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+      updateCounters();
+    },
+  });
+}
+
+function openAnalysisEditor() {
+  const analysis = (state.settings && state.settings.analysis) || {};
+  const html = `<form id="analysis-editor-form" class="settings-grid">${analysisFieldsHtml(analysis)}</form>`;
+  openModal('编辑分析参数', html, {
+    size: 'wide',
+    footer: `<button class="btn" type="button" id="analysis-editor-fill">填入默认</button>
+      <button class="btn" type="button" data-modal-close>取消</button>
+      <button class="btn primary" type="submit" form="analysis-editor-form">保存</button>`,
+    onMount: (overlay) => {
+      const form = overlay.querySelector('#analysis-editor-form');
+      overlay.querySelector('#analysis-editor-fill').addEventListener('click', () => {
+        fillBySpec(form, 'analysis', SETTING_SPECS.analysis, state.defaults.analysis);
+        toast('已填入默认分析参数（点击“保存”生效）');
+      });
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await saveSection('analysis', collectBySpec(form, SETTING_SPECS.analysis));
+          closeModal();
+          await renderPrompts();
+        } catch (err) { toast(err.message, 'err'); }
+      });
+    },
+  });
+}
+
 async function renderPrompts() {
   contentEl().innerHTML = '<div class="loading">加载设置…</div>';
   try {
@@ -995,50 +1107,19 @@ async function renderPrompts() {
 
     contentEl().innerHTML = `
       <div class="card">
-        <div class="card-head"><h3>打分标准（提示词）</h3><div class="form-row"><button class="btn small" type="button" id="prompts-fill-defaults">填入内置默认</button><button class="btn small primary" type="button" id="prompts-save">保存提示词</button></div></div>
-        <p class="hint" style="margin-top:0">默认内容来自 InkTime 原项目的 <code>call_vlm</code> / <code>generate_side_caption</code> 提示词，可自由改写或追加自定义规则。修改后对后续分析生效。</p>
-        <form id="form-prompts">
-          <label>打分 system 提示词（要求模型输出 JSON：caption / type / memory_score / beauty_score / reason）
-            <textarea name="scoring_system" rows="20" data-counter="cnt-scoring-system">${esc(prompts.scoring_system || '')}</textarea>
-          </label>
-          <div class="small muted" id="cnt-scoring-system" style="text-align:right"></div>
-          <label style="margin-top:8px">打分 user 提示词（随图片一起发送）
-            <textarea name="scoring_user" rows="2" data-counter="cnt-scoring-user">${esc(prompts.scoring_user || '')}</textarea>
-          </label>
-          <div class="small muted" id="cnt-scoring-user" style="text-align:right"></div>
-        </form>
+        <div class="card-head"><h3>打分标准（提示词）</h3><div class="form-row"><button class="btn small primary" type="button" data-action="prompt-edit" data-kind="scoring">编辑</button></div></div>
+        ${promptPreviewHtml(prompts, 'scoring')}
       </div>
 
       <div class="card">
-        <div class="card-head"><h3>一句话文案标准（提示词）</h3><div class="form-row"><button class="btn small" type="button" id="side-fill-defaults">填入内置默认</button><button class="btn small primary" type="button" id="side-save">保存文案提示词</button></div></div>
-        <form id="form-side-prompts">
-          <label>文案 system 提示词
-            <textarea name="side_system" rows="16" data-counter="cnt-side-system">${esc(prompts.side_system || '')}</textarea>
-          </label>
-          <div class="small muted" id="cnt-side-system" style="text-align:right"></div>
-          <label style="margin-top:8px">文案 user 提示词
-            <textarea name="side_user" rows="2" data-counter="cnt-side-user">${esc(prompts.side_user || '')}</textarea>
-          </label>
-          <div class="small muted" id="cnt-side-user" style="text-align:right"></div>
-        </form>
+        <div class="card-head"><h3>一句话文案标准（提示词）</h3><div class="form-row"><button class="btn small primary" type="button" data-action="prompt-edit" data-kind="side">编辑</button></div></div>
+        ${promptPreviewHtml(prompts, 'side')}
       </div>
 
       <div class="card">
-        <div class="card-head"><h3>分析参数</h3><div class="form-row"><button class="btn small" type="button" id="analysis-fill-defaults">填入默认</button><button class="btn small primary" type="button" id="analysis-save">保存</button></div></div>
-        <form id="form-analysis" class="settings-grid">
-          <label>并发线程数（1-32）<input type="number" name="concurrency" min="1" max="32" value="${esc(analysis.concurrency)}"></label>
-          <label>单次任务最多处理张数（0=不限）<input type="number" name="batch_limit" min="0" value="${esc(analysis.batch_limit)}"></label>
-          <label>请求超时（秒）<input type="number" name="timeout_sec" min="5" max="3600" value="${esc(analysis.timeout_sec)}"></label>
-          <label>失败渠道冷却（秒）<input type="number" name="failover_cooldown_sec" min="0" max="86400" value="${esc(analysis.failover_cooldown_sec)}"></label>
-          <label>发送前长边缩放（像素，0=不缩放）<input type="number" name="vlm_max_long_edge" min="0" max="20000" value="${esc(analysis.vlm_max_long_edge)}"></label>
-          <label>JPEG 质量（50-100）<input type="number" name="jpeg_quality" min="50" max="100" value="${esc(analysis.jpeg_quality)}"></label>
-          <label>主分析温度<input type="number" name="temperature_main" min="0" max="2" step="0.1" value="${esc(analysis.temperature_main)}"></label>
-          <label>一句话文案温度<input type="number" name="temperature_side" min="0" max="2" step="0.1" value="${esc(analysis.temperature_side)}"></label>
-          <label>一句话文案 max_tokens<input type="number" name="side_caption_max_tokens" min="1" max="4096" value="${esc(analysis.side_caption_max_tokens)}"></label>
-          <label>失败照片最大重试次数（增量）<input type="number" name="max_attempts" min="1" max="20" value="${esc(analysis.max_attempts)}"></label>
-          <label class="check"><input type="checkbox" name="side_caption_enabled" ${analysis.side_caption_enabled ? 'checked' : ''}> 启用一句话文案（第二次视觉模型调用）</label>
-          <label class="check"><input type="checkbox" name="retry_failed" ${analysis.retry_failed ? 'checked' : ''}> 增量分析时重试失败照片</label>
-        </form>
+        <div class="card-head"><h3>分析参数</h3><div class="form-row"><button class="btn small primary" type="button" data-action="analysis-edit">编辑</button></div></div>
+        ${analysisSummaryHtml(analysis)}
+        <div class="hint" style="margin-top:8px">并发、超时、长边、温度、文案与失败重试等参数；点击右上角“编辑”打开完整窗口。</div>
       </div>
 
       <div class="card" id="face-settings">
@@ -1050,6 +1131,8 @@ async function renderPrompts() {
           <label>模型包<select name="model_pack">${facePackOptions}</select></label>
           <label>人物匹配阈值（0.1-0.95，越低越宽松）<input type="number" name="match_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.match_threshold)}"></label>
           <label>自动聚合阈值（0.1-0.95）<input type="number" name="cluster_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.cluster_threshold)}"></label>
+          <label class="span-3">模型下载代理（可选）<input name="download_proxy" value="${esc(face.download_proxy || '')}" placeholder="http://host.docker.internal:7890"></label>
+          <div class="span-3 small muted">代理只用于下载人脸模型，不会改变 AI 接口请求；留空则直连 GitHub。Docker 容器里访问宿主机代理通常填 <code>http://host.docker.internal:7890</code>（端口按实际代理修改）；如果代理在另一个容器或局域网机器，填对应地址。</div>
           <div class="span-3 small muted">${esc(facePackNotes)}</div>
           <details class="span-3">
             <summary>高级识别参数（一般不用改）</summary>
@@ -1102,52 +1185,10 @@ async function renderPrompts() {
         <div class="hint">扫描设置对新建相册的默认值生效；已有相册的“递归 / 跳过截图 / 自定义扩展名”在相册编辑中单独设置。</div>
       </div>`;
 
-    const formPrompts = document.getElementById('form-prompts');
-    const formSide = document.getElementById('form-side-prompts');
-    const formAnalysis = document.getElementById('form-analysis');
     const formScoring = document.getElementById('form-scoring');
     const formScan = document.getElementById('form-scan');
     const formFace = document.getElementById('form-face');
 
-    document.getElementById('prompts-save').addEventListener('click', async () => {
-      try {
-        await saveSection('prompts', {
-          scoring_system: fv(formPrompts, 'scoring_system'),
-          scoring_user: fv(formPrompts, 'scoring_user'),
-          side_system: fv(formSide, 'side_system'),
-          side_user: fv(formSide, 'side_user'),
-        });
-      } catch (e) { toast(e.message, 'err'); }
-    });
-    document.getElementById('side-save').addEventListener('click', async () => {
-      try {
-        await saveSection('prompts', {
-          scoring_system: fv(formPrompts, 'scoring_system'),
-          scoring_user: fv(formPrompts, 'scoring_user'),
-          side_system: fv(formSide, 'side_system'),
-          side_user: fv(formSide, 'side_user'),
-        });
-      } catch (e) { toast(e.message, 'err'); }
-    });
-    document.getElementById('prompts-fill-defaults').addEventListener('click', () => {
-      formPrompts.elements['scoring_system'].value = state.defaults.prompts.scoring_system || '';
-      formPrompts.elements['scoring_user'].value = state.defaults.prompts.scoring_user || '';
-      updateCounters();
-      toast('已填入内置打分提示词（点击“保存提示词”生效）');
-    });
-    document.getElementById('side-fill-defaults').addEventListener('click', () => {
-      formSide.elements['side_system'].value = state.defaults.prompts.side_system || '';
-      formSide.elements['side_user'].value = state.defaults.prompts.side_user || '';
-      updateCounters();
-      toast('已填入内置文案提示词（点击“保存文案提示词”生效）');
-    });
-    document.getElementById('analysis-save').addEventListener('click', async () => {
-      try { await saveSection('analysis', collectBySpec(formAnalysis, SETTING_SPECS.analysis)); } catch (e) { toast(e.message, 'err'); }
-    });
-    document.getElementById('analysis-fill-defaults').addEventListener('click', () => {
-      fillBySpec(formAnalysis, 'analysis', SETTING_SPECS.analysis, state.defaults.analysis);
-      toast('已填入默认分析参数（点击“保存”生效）');
-    });
     document.getElementById('scoring-save').addEventListener('click', async () => {
       try { await saveSection('scoring', collectBySpec(formScoring, SETTING_SPECS.scoring)); } catch (e) { toast(e.message, 'err'); }
     });
@@ -1175,6 +1216,9 @@ async function renderPrompts() {
     contentEl().innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
   }
 }
+
+actions['prompt-edit'] = (el) => openPromptEditor(el.dataset.kind);
+actions['analysis-edit'] = () => openAnalysisEditor();
 
 /* =========================================================================
  * 任务与调度
@@ -2030,20 +2074,36 @@ actions['database-refresh'] = () => renderDatabase();
  * 日志
  * ========================================================================= */
 
+function logsDebugPreference() {
+  try { return localStorage.getItem('inkpick-log-mode') === 'debug'; } catch (e) { return false; }
+}
+
 async function renderLogs() {
   contentEl().innerHTML = '<div class="loading">读取日志…</div>';
   try {
-    const d = await api('/api/logs?lines=300');
+    const debug = logsDebugPreference();
+    const d = await api(`/api/logs?lines=300&mode=${debug ? 'debug' : 'simple'}`);
     contentEl().innerHTML = `
       <div class="card">
-        <div class="card-head"><h3>应用日志</h3><div class="form-row"><button class="btn small" data-action="logs-refresh">刷新</button><a class="btn small" href="/api/logs/download">下载日志</a></div></div>
-        <div class="small muted">${esc(d.file)} · 显示最近 ${d.count} 行（单文件最大 5MB，自动轮转保留 3 份）</div>
-        <pre class="log-pre">${esc((d.lines || []).join('\n'))}</pre>
+        <div class="card-head"><h3>应用日志</h3><div class="form-row"><button class="btn small" data-action="logs-refresh">刷新</button><a class="btn small" href="/api/logs/download">下载原始日志</a></div></div>
+        <div class="log-mode-bar">
+          <label class="switch-label"><input type="checkbox" id="logs-debug-toggle" ${debug ? 'checked' : ''}> 调试模式（显示原始日志和错误堆栈）</label>
+          <span class="mode-caption muted">当前：${debug ? '调试模式' : '简洁模式'} · ${debug ? '适合排查问题' : '只显示能看懂的运行事件'}</span>
+        </div>
+        <div class="small muted" style="margin-top:8px">${esc(d.file)} · 显示最近 ${d.count} 条${debug ? '原始日志' : '整理后的事件'}（单文件最大 5MB，自动轮转保留 3 份）。${debug ? '可直接下载原始日志发给开发者排查。' : '错误会折叠为一句提示；需要详细信息时打开上面的调试模式。'}</div>
+        <pre class="log-pre ${debug ? '' : 'simple'}">${esc((d.lines || []).join('\n') || '（暂无日志）')}</pre>
       </div>
       <div class="card">
         <div class="card-head"><h3>任务日志</h3></div>
         <div class="hint">每张照片的处理结果、扫描统计、渠道失败与冷却、取消等情况记录在任务日志里；在“概览 / 任务与调度”的任务行点击“日志”即可查看。</div>
       </div>`;
+    const toggle = document.getElementById('logs-debug-toggle');
+    if (toggle) {
+      toggle.addEventListener('change', () => {
+        try { localStorage.setItem('inkpick-log-mode', toggle.checked ? 'debug' : 'simple'); } catch (e) { /* ignore */ }
+        renderLogs();
+      });
+    }
   } catch (e) {
     contentEl().innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
   }
