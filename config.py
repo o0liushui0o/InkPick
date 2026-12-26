@@ -25,7 +25,7 @@ DISABLE_BACKGROUND = os.environ.get("INKPICK_DISABLE_BACKGROUND", "0") == "1"
 PORT = int(os.environ.get("INKPICK_PORT", "8765"))
 APP_NAME = "InkPick"
 APP_NAME_ZH = "墨选"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 CITY_CSV = BASE_DIR / "data" / "world_cities_zh.csv"
 DEFAULT_PROMPTS_FILE = BASE_DIR / "data" / "default_prompts.json"

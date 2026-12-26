@@ -331,6 +331,16 @@ def _validate_section(section: str, payload: dict) -> dict:
             if not parsed.hostname or not parsed.port:
                 raise ValueError("模型下载代理格式应为 http://主机:端口，例如 http://host.docker.internal:7890")
             value["download_proxy"] = proxy
+        accelerator = str(value.get("download_accelerator_url") or "").strip()
+        if accelerator:
+            if "://" not in accelerator:
+                accelerator = "https://" + accelerator
+            if not re.match(r"^https?://", accelerator, re.IGNORECASE):
+                raise ValueError("模型下载加速地址仅支持 http:// 或 https:// 地址")
+            parsed_accel = urllib.parse.urlparse(accelerator)
+            if not parsed_accel.netloc:
+                raise ValueError("模型下载加速地址格式不正确，例如 https://hf-mirror.com")
+            value["download_accelerator_url"] = accelerator.rstrip("/")
     return value
 
 
@@ -883,6 +893,36 @@ def api_faces_status():
     return jsonify(
         face=faces.manager.status(),
         settings=db.get_settings().get("face", {}),
+    )
+
+
+@app.get("/api/faces/model/status")
+def api_face_model_status():
+    settings = db.get_settings().get("face") or {}
+    pack = (request.args.get("pack") or settings.get("model_pack") or "buffalo_l").strip()
+    if pack not in defaults.VALID_FACE_MODEL_PACKS:
+        return _bad("未知模型包")
+    return jsonify(
+        download=faces.model_download_status(),
+        installed=faces.model_pack_installed(pack),
+        model_pack=pack,
+    )
+
+
+@app.post("/api/faces/model/download")
+def api_face_model_download():
+    settings = db.get_settings().get("face") or {}
+    try:
+        faces.start_model_download(settings)
+    except ValueError as exc:
+        return _bad(str(exc))
+    except RuntimeError as exc:
+        return _bad(str(exc), 409)
+    pack = str(settings.get("model_pack") or "buffalo_l")
+    return jsonify(
+        download=faces.model_download_status(),
+        installed=faces.model_pack_installed(pack),
+        model_pack=pack,
     )
 
 
@@ -1526,6 +1566,7 @@ def _simple_log_message(message: str, technical: bool = False) -> str:
     if job_match:
         msg = f"任务 #{job_match.group(1)}：{job_match.group(2)}"
     replacements = [
+        (r"^人脸模型下载失败：([^（]+)（.*）$", r"人脸模型下载失败：\1（请检查加速地址或代理，详情请切换到调试模式）"),
         (r"^(.*?)渠道 (.+?) 失败（冷却 ([0-9.]+)s）：.*$", r"\1AI 渠道「\2」调用失败，已自动尝试下一个渠道（冷却 \3 秒）"),
         (r"^所有 (\d+) 个渠道均请求失败（最后错误：.*）$", "所有 AI 渠道都调用失败，请检查模型渠道的 API 设置"),
         (r"^待处理 (\d+) 张，并发 (\d+)，候选渠道 (\d+) 个$", r"准备分析 \1 张照片（并发 \2，可用 AI 渠道 \3 个）"),
@@ -1539,6 +1580,8 @@ def _simple_log_message(message: str, technical: bool = False) -> str:
         (r"^scheduler queued daily full job (\d+)$", r"每日全量任务 #\1 已加入队列"),
         (r"^InkPick (.+) started \((.*)\)$", r"InkPick \1 已启动，相册目录：\2"),
         (r"^加载人脸模型：pack=(\S+) det_size=(\d+) threads=(\d+)（首次启用需要下载模型）$", r"正在加载人脸模型：\1（线程 \3；首次启用需要下载模型）"),
+        (r"^开始下载人脸模型：(.+)（来源：HF 镜像 .*，约 .*）$", r"开始下载人脸模型：\1（来源：HF 镜像）"),
+        (r"^开始下载人脸模型：(.+)（来源：GitHub 官方，约 .*）$", r"开始下载人脸模型：\1（来源：GitHub 官方）"),
         (r"^开始下载人脸模型：(.+)（(直连|已配置代理|[^，]+)，https?://.*）$", r"开始下载人脸模型：\1（\2）"),
         (r"^unhandled exception on (.+)$", r"接口 \1 处理出错（详情请切换到调试模式）"),
         (r"^face manager error$", "人脸识别后台出错（详情请切换到调试模式）"),

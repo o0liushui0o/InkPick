@@ -924,7 +924,7 @@ const SETTING_SPECS = {
   },
   scan: { extensions: 'list', skip_screenshots: 'bool', recursive: 'bool', exclude_patterns: 'list', cleanup_deleted: 'bool' },
   face: {
-    enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', download_proxy: 'text', match_threshold: 'number',
+    enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', download_accelerator_url: 'text', download_proxy: 'text', match_threshold: 'number',
     cluster_threshold: 'number', det_size: 'number', det_score_threshold: 'number', min_face_size_px: 'number',
     max_faces_per_photo: 'number', image_max_edge: 'number', threads: 'number', max_attempts: 'number',
     resource_guard_enabled: 'bool', guard_resume_seconds: 'number', cpu_threshold_percent: 'number',
@@ -1087,13 +1087,101 @@ function openAnalysisEditor() {
   });
 }
 
+function faceDownloadActive(d) {
+  return ['preparing', 'downloading', 'extracting'].includes(String(d && d.state));
+}
+
+function faceDownloadSourceLabel(d) {
+  if (!d) return '';
+  if (d.source === 'accelerated') return `HF 镜像${d.accelerator_url ? '（' + d.accelerator_url + '）' : ''}`;
+  if (d.source === 'github') return 'GitHub 官方';
+  return '';
+}
+
+function renderFaceDownloadBox(md) {
+  const box = document.getElementById('face-download-box');
+  if (!box) return;
+  const d = (md && md.download) || {};
+  const installed = !!(md && md.installed);
+  const active = faceDownloadActive(d);
+  const pack = d.pack || (md && md.model_pack) || (state.settings && state.settings.face && state.settings.face.model_pack) || '模型';
+  const pct = Math.max(0, Math.min(100, Number(d.percent) || 0));
+  const bar = document.getElementById('face-download-bar');
+  const stateEl = document.getElementById('face-download-state');
+  const detail = document.getElementById('face-download-detail');
+  const btn = document.getElementById('face-download-btn');
+  if (bar) bar.style.width = `${pct}%`;
+  if (btn) {
+    btn.disabled = active;
+    btn.textContent = active ? '下载中…' : '下载模型';
+  }
+  if (stateEl) {
+    if (active) stateEl.textContent = `正在下载 ${pack}`;
+    else if (d.state === 'failed' && !installed) stateEl.textContent = '下载失败';
+    else if (installed || d.state === 'done') stateEl.textContent = '模型已下载';
+    else stateEl.textContent = '模型尚未下载';
+  }
+  if (detail) {
+    if (active) {
+      const total = Number(d.total_bytes) || 0;
+      const got = Number(d.downloaded_bytes) || 0;
+      const speed = Number(d.speed_bps) || 0;
+      const parts = [];
+      if (d.state === 'extracting') parts.push('正在校验并安装模型文件');
+      else parts.push(`${pct.toFixed(1)}%`);
+      if (total > 0) parts.push(`${fmtBytes(got)} / ${fmtBytes(total)}`);
+      if (speed > 0) parts.push(`${fmtBytes(speed)}/s`);
+      if (d.current_file) parts.push(`当前文件：${d.current_file}`);
+      if (d.message && d.state !== 'downloading') parts.push(d.message);
+      detail.textContent = parts.join(' · ');
+    } else if (d.state === 'failed' && !installed) {
+      detail.textContent = `下载失败：${d.error || '未知错误'}。可检查加速地址或代理后重试。`;
+    } else if (installed || d.state === 'done') {
+      const source = faceDownloadSourceLabel(d);
+      detail.textContent = `模型已就绪${source ? '（来源：' + source + '）' : ''}。可继续启用或保存人脸设置。`;
+    } else {
+      detail.textContent = `点击“下载模型”会先保存上方人脸设置，再下载 ${pack}。`;
+    }
+  }
+}
+
+async function refreshFaceDownloadStatus() {
+  const md = await api('/api/faces/model/status');
+  state.faceModelStatus = md;
+  renderFaceDownloadBox(md);
+  return md;
+}
+
+function ensureFaceDownloadPolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(async () => {
+    try {
+      const md = await refreshFaceDownloadStatus();
+      if (!faceDownloadActive(md.download)) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        if (md.installed) toast('人脸模型下载完成');
+        else if (md.download && md.download.state === 'failed') toast(`模型下载失败：${md.download.error || '未知错误'}`, 'err');
+      }
+    } catch (e) {
+      /* 下载状态查询失败时保持页面可用，用户可手动刷新 */
+    }
+  }, 1000);
+}
+
 async function renderPrompts() {
+  clearTimers();
   contentEl().innerHTML = '<div class="loading">加载设置…</div>';
   try {
-    const [sd, dd] = await Promise.all([api('/api/settings'), api('/api/defaults')]);
+    const [sd, dd, md] = await Promise.all([
+      api('/api/settings'),
+      api('/api/defaults'),
+      api('/api/faces/model/status').catch(() => null),
+    ]);
     state.settings = sd.settings;
     state.defaults = dd.settings;
     state.faceModelPacks = dd.face_model_packs || [];
+    state.faceModelStatus = md;
     const s = sd.settings;
     const prompts = s.prompts;
     const analysis = s.analysis;
@@ -1131,8 +1219,9 @@ async function renderPrompts() {
           <label>模型包<select name="model_pack">${facePackOptions}</select></label>
           <label>人物匹配阈值（0.1-0.95，越低越宽松）<input type="number" name="match_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.match_threshold)}"></label>
           <label>自动聚合阈值（0.1-0.95）<input type="number" name="cluster_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.cluster_threshold)}"></label>
-          <label class="span-3">模型下载代理（可选）<input name="download_proxy" value="${esc(face.download_proxy || '')}" placeholder="http://host.docker.internal:7890"></label>
-          <div class="span-3 small muted">代理只用于下载人脸模型，不会改变 AI 接口请求；留空则直连 GitHub。Docker 容器里访问宿主机代理通常填 <code>http://host.docker.internal:7890</code>（端口按实际代理修改）；如果代理在另一个容器或局域网机器，填对应地址。</div>
+          <label class="span-2">模型下载加速地址（默认 HF 镜像，可修改；留空=GitHub 官方）<input name="download_accelerator_url" value="${esc(face.download_accelerator_url || '')}" placeholder="https://hf-mirror.com"></label>
+          <label>模型下载代理（可选）<input name="download_proxy" value="${esc(face.download_proxy || '')}" placeholder="http://host.docker.internal:7890"></label>
+          <div class="span-3 small muted">默认使用 <code>https://hf-mirror.com</code> 下载识别所需的检测+识别模型，也可以改成其他 Hugging Face 兼容镜像；留空则下载 GitHub 官方 zip。代理和加速地址可同时使用；代理只影响模型下载，不会改变 AI 接口请求。Docker 容器访问宿主机代理通常填 <code>http://host.docker.internal:7890</code>。</div>
           <div class="span-3 small muted">${esc(facePackNotes)}</div>
           <details class="span-3">
             <summary>高级识别参数（一般不用改）</summary>
@@ -1157,6 +1246,15 @@ async function renderPrompts() {
             </div>
           </details>
         </form>
+        <div class="face-download-box" id="face-download-box">
+          <div class="form-row">
+            <button class="btn small primary" type="button" id="face-download-btn">下载模型</button>
+            <span id="face-download-state" class="small muted"></span>
+          </div>
+          <div class="progress" style="margin-top:8px"><div class="progress-bar" id="face-download-bar" style="width:0%"></div></div>
+          <div class="small muted" id="face-download-detail"></div>
+          <div class="small muted" style="margin-top:6px">点击“下载模型”会先保存上方人脸设置，再开始下载；下载中会显示进度、速度和当前文件。</div>
+        </div>
         <div class="hint">资源保护同时检查整机 CPU、内存占用和可用内存；超限时人脸后台会暂停并在资源恢复后继续。人脸识别只在后台单线程执行，不会阻塞其他分析任务；开启“仅对已人脸识别照片打分”后，分析任务会等待对应照片识别完成。</div>
       </div>
 
@@ -1210,6 +1308,25 @@ async function renderPrompts() {
       fillBySpec(formFace, 'face', SETTING_SPECS.face, state.defaults.face);
       toast('已填入默认人脸设置（点击“保存”生效）');
     });
+    document.getElementById('face-download-btn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '保存中…';
+      try {
+        await saveSection('face', collectBySpec(formFace, SETTING_SPECS.face));
+        const r = await api('/api/faces/model/download', { method: 'POST' });
+        state.faceModelStatus = r;
+        renderFaceDownloadBox(r);
+        if (faceDownloadActive(r.download)) ensureFaceDownloadPolling();
+        else if (r.installed) toast('当前模型已下载，无需重复下载');
+        else toast('已开始下载人脸模型');
+      } catch (err) {
+        toast(err.message, 'err');
+        try { await refreshFaceDownloadStatus(); } catch (e2) { /* ignore */ }
+      }
+    });
+    renderFaceDownloadBox(md);
+    if (faceDownloadActive(md && md.download)) ensureFaceDownloadPolling();
     $$('textarea[data-counter]').forEach((ta) => ta.addEventListener('input', updateCounters));
     updateCounters();
   } catch (e) {

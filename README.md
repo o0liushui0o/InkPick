@@ -26,7 +26,7 @@
 | 调度 | 定时增量（周期分钟）、每日定时全量（HH:MM）；上次/下次时间显示；有任务运行时不会重复入队 |
 | 图库 | 缩略图网格、筛选（相册/状态/最低回忆分/最低美观分/有无一句话/有无 GPS/类型/拍摄日期/分析日期/全文搜索）、排序、分页、导出 CSV；点击查看大图与全部信息（描述、一句话、理由、EXIF、原始模型返回 JSON） |
 | 图库编辑 | 直接修改 caption、side_caption、reason、type、memory_score、beauty_score；单张重新分析；删除记录（不删原图） |
-| 人脸识别 | 可选开启（默认关闭）的本地 InsightFace 人脸检测/识别；后台单线程；CPU/内存超阈值自动暂停、恢复后继续；首次下载模型可配置 HTTP/HTTPS 代理；人脸自动聚合、合并、重新匹配/重新识别、标签、人物关系；得分时把人物姓名与标签注入提示词；完全本地 CPU，不上传人脸服务 |
+| 人脸识别 | 可选开启（默认关闭）的本地 InsightFace 人脸检测/识别；后台单线程；CPU/内存超阈值自动暂停、恢复后继续；模型默认走 HF 镜像加速（可改地址、可配代理），可手动下载并显示进度/速度；人脸自动聚合、合并、重新匹配/重新识别、标签、人物关系；得分时把人物姓名与标签注入提示词；完全本地 CPU，不上传人脸服务 |
 | 数据库与系统 | 连接状态、延迟、PostgreSQL 版本、库名、脱敏连接串、数据库大小、各表数量与占用空间；应用/Python/平台/CPU/内存/磁盘/运行时长/路径/后台调度状态；`/healthz` 健康检查 |
 | 日志 | 默认“简洁模式”（把运行事件整理成中文，折叠错误堆栈），可切换“调试模式”查看原始日志与堆栈；下载原始日志；5MB 轮转保留 3 份；任务日志在任务行内查看 |
 | 安全 | 可选控制台密码（`INKPICK_ADMIN_PASSWORD`）；相册路径默认限制在 `/albums` 内；所有相册只读挂载；图片仅通过已入库记录读取 |
@@ -105,7 +105,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.3.0"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.4.0"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -145,7 +145,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.3.0`、`1.3` 等（推送 `v1.3.0` 标签时生成）。
+- 版本标签：`1.4.0`、`1.4` 等（推送 `v1.4.0` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -159,7 +159,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.3.0 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.4.0 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
@@ -219,7 +219,8 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.3.0 docker compose up -d
 - **重新识别**：顶部“重新识别人脸”可重新识别失败照片或全部照片（全部会清空人脸分组后重检，人物姓名/标签/关系保留）；照片详情中可对单张重新识别人脸；另有“重新匹配”只重跑未分组人脸的身份匹配
 - **人脸页面状态**：`face_status`（待识别 / 识别中 / 已识别 / 失败）与 `face_count`；图库可按人脸状态筛选，照片详情展示人脸缩略图、人物姓名与标签
 - **资源保护**：默认开启。系统 CPU 占用、内存占用、可用内存任一项超过阈值时人脸后台自动暂停（页面显示原因），资源恢复后继续；单线程推理，可通过设置调整线程数/模型包
-- **模型下载代理**：设置页“模型下载代理”可填 `http://host.docker.internal:7890`（按实际代理修改），只用于首次下载模型，不影响 AI 接口请求；宿主机代理在 Docker 里通常通过 `host.docker.internal` 访问（compose 已配置 host-gateway）
+- **模型下载**：设置页有“下载模型”按钮，不需要先启用人脸识别；下载前会保存当前设置，后台下载并显示进度、已下载/总量、速度、当前文件和失败原因。默认加速地址 `https://hf-mirror.com`（可由 `face.download_accelerator_url` 修改为其他 HF 兼容镜像；留空使用 GitHub 官方 zip），只下载识别所需的检测+识别文件：`buffalo_sc` / `buffalo_s` 约 16MB、`buffalo_l` 约 191MB、`antelopev2` 约 278MB；官方完整 zip 约 14 / 122 / 275 / 344MB。默认镜像源仓库：`buffalo_sc → WePrompt/buffalo_sc`，`buffalo_s` / `buffalo_l → deepghs/insightface`，`antelopev2 → Arpit-Bansal/insightface_models`。
+- **模型下载代理**：设置页“模型下载代理”可填 `http://host.docker.internal:7890`（按实际代理修改），只用于模型下载，不影响 AI 接口请求；宿主机代理在 Docker 里通常通过 `host.docker.internal` 访问（compose 已配置 host-gateway）。代理可与加速地址同时使用，也可以只用加速地址。
 - **宝宝跨年龄**：识别时按已有人脸的最大相似度匹配（不是只看一个平均脸）；可调低匹配/聚合阈值，使用“自动聚合 + 手动合并”纠正；`antelopev2` 精度更高也更慢更占内存
 - 隐私：人脸识别完全在本机 CPU 上执行，照片不会上传到外部人脸服务
 
@@ -227,7 +228,7 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.3.0 docker compose up -d
 - **打分标准提示词**：`scoring_system`（要求模型输出 JSON：`caption` / `type` / `memory_score` / `beauty_score` / `reason`）与 `scoring_user`；内置内容与原项目 `call_vlm()` 完全一致
 - **一句话文案标准提示词**：`side_system` 与 `side_user`；内置内容与原项目 `generate_side_caption()` 完全一致
 - **分析参数**：并发、单次上限、超时、冷却、缩放长边、JPEG 质量、温度、文案 tokens、启用文案、失败重试、最大尝试次数
-- **本地人脸识别设置**：启用开关、仅对已人脸识别照片打分、模型包（buffalo_sc / buffalo_s / buffalo_l / antelopev2）、模型下载代理（可选，HTTP/HTTPS）、匹配/聚合阈值、检测尺寸/置信度/最小人脸/单图最多人脸/缩放长边/线程数/失败最大尝试；可展开高级识别参数与资源保护（CPU/内存阈值、最少可用内存、暂停后重试间隔）
+- **本地人脸识别设置**：启用开关、仅对已人脸识别照片打分、模型包（buffalo_sc / buffalo_s / buffalo_l / antelopev2）、模型下载加速地址（默认 HF 镜像，可修改或留空回退 GitHub 官方）、模型下载代理（可选，HTTP/HTTPS）、匹配/聚合阈值、检测尺寸/置信度/最小人脸/单图最多人脸/缩放长边/线程数/失败最大尝试；可展开高级识别参数与资源保护（CPU/内存阈值、最少可用内存、暂停后重试间隔）
 - **打分规则参数**：异地加分、常驻地、半径、城市匹配距离与网格
 - **扫描设置**：扩展名、排除关键字、跳过截图、递归、清理已删除记录
 - 提示词与分析参数默认不展开编辑器，点击卡片右上角“编辑”在弹窗里修改；每个区块支持“保存”，提示词支持“填入内置默认”；所有数值有服务端范围校验
@@ -368,6 +369,8 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | POST | `/api/photos/<id>/analyze` | 单张重新分析任务 |
 | POST | `/api/photos/<id>/face` | 重置该照片人脸状态并让后台重新识别（清空该照片人脸记录） |
 | GET | `/api/faces/status` | 人脸后台状态、进度计数、资源采样与当前设置 |
+| GET | `/api/faces/model/status?pack=` | 模型下载状态（含 state、进度、速度、当前文件、来源）与模型是否已安装 |
+| POST | `/api/faces/model/download` | 按已保存的人脸设置启动后台模型下载（人脸关闭时也可用） |
 | GET | `/api/persons?search=` | 人物列表（含标签、人脸数、关系数） |
 | POST | `/api/persons` | 新建人物（可带 `face_ids`） |
 | GET/PATCH/DELETE | `/api/persons/<id>` | 人物详情（含人脸与关系）/ 修改姓名标签备注封面 / 删除人物 |
@@ -443,7 +446,8 @@ curl http://localhost:8765/api/jobs/1
 - **数据库备份**：见上文 `pg_dump`；`docker compose down -v` 会删除卷，请勿误用。
 - **扩展名**：支持 `jpg jpeg png bmp webp heic heif`（可在扫描设置里增删），HEIC 依赖 pillow-heif。
 - **人脸识别没反应/一直待识别**：确认“本地人脸识别”已启用；首次启用会在后台下载模型到 `/data/models/insightface`（需要联网，`/api/faces/status` 会显示加载/错误状态）。查看人脸管理页顶部状态与原因。
-- **模型下载慢 / 想走本机代理**：在“模型下载代理”填写 `http://host.docker.internal:7890`（改为你本机代理的端口；也可以填局域网代理地址），保存后重新触发模型加载/下载。代理只作用于模型 zip 下载，不影响 VLM 接口。若模型目录已有可用文件，不会再下载；需要强制重下时可清理 `/data/models/insightface/models/<模型包>` 后重试。
+- **模型下载慢 / 下载不了**：默认已改用 `https://hf-mirror.com` 加速，可在“模型下载加速地址”改成其他 HF 兼容镜像；也可以在“模型下载代理”填 `http://host.docker.internal:7890`（改为你本机代理的端口），两者可同时使用。点击人脸设置里的“下载模型”会手动开始并显示进度/速度；不需要先启用人脸识别。加速地址留空则下载 GitHub 官方 zip；镜像/官方源文件都来自 InsightFace 上游。
+- **想强制重新下载模型**：先清理 `/data/models/insightface/models/<模型包>`，再点击“下载模型”或重新启用识别。已有完整模型文件时不会重复下载。
 - **日志看不懂**：日志页默认“简洁模式”已经隐藏堆栈；需要排查时打开“调试模式”，或下载原始日志。
 - **人脸识别被暂停**：资源保护检测到整机 CPU、内存或可用内存超过阈值；等资源恢复或到设置里调整阈值/最少可用内存。模型加载与首次推理也会占用资源。
 - **分析任务卡在“等待人脸识别”**：说明开启了“仅对已人脸识别的照片打分”且该照片还没识别完（可能模型在下载或资源保护暂停）。到人脸管理页看状态；也可以先取消任务、关闭该开关再分析。
@@ -480,7 +484,7 @@ Windows 上宿主机的 `docker` 可能由 `~/.local/bin/docker.cmd` 提供，�
 
 > Windows Git Bash 下 `$(pwd)` 得到的是 `/c/...`，本机 Docker 包装器不会转换这种路径；绑定挂载请直接写 `C:/Users/...`。脚本内的 `--albums-host` 仍是宿主机路径。
 
-测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载代理设置校验、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **151** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
+测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **160** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
 
 ```bash
 docker rm -f inkpick-mock-vlm
@@ -496,7 +500,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 - **InkTime**（<https://github.com/dai-hongtao/InkTime>，MIT License，Copyright (c) 2025 dai-hongtao）：InkPick 的照片分析流程、打分与一句话文案提示词、默认评分参数、离线中文城市库以及部分实现思路均来自或改编自 InkTime 的照片分析部分。原版权与许可声明已保留在 `LICENSE` 与 `NOTICE.md` 中。ESP32 固件、墨水屏 `.bin` 渲染、PCB 硬件设计等未包含在本项目中。
 - **GeoNames**（<https://www.geonames.org/>，© GeoNames contributors，CC BY 4.0）：`data/world_cities_zh.csv` 中的城市数据基于 GeoNames 数据制作。
-- **InsightFace**（<https://github.com/deepinsight/insightface>）：本地人脸识别使用 InsightFace Python 包。其**代码**以 MIT License 发布；其**预训练模型**（buffalo_sc / buffalo_s / buffalo_l / antelopev2 等）按上游 README 声明仅限**非商业研究用途**，商业使用需联系 InsightFace 取得授权（`recognition-oss-pack@insightface.ai` 等，以官方最新说明为准）。InkPick 镜像**不随附**这些模型，首次启用时由 InsightFace 从官方地址下载到数据卷 `/data/models/insightface`；请自行确认使用场景符合模型许可。
+- **InsightFace**（<https://github.com/deepinsight/insightface>）：本地人脸识别使用 InsightFace Python 包。其**代码**以 MIT License 发布；其**预训练模型**（buffalo_sc / buffalo_s / buffalo_l / antelopev2 等）按上游 README 声明仅限**非商业研究用途**，商业使用需联系 InsightFace 取得授权（`recognition-oss-pack@insightface.ai` 等，以官方最新说明为准）。InkPick 镜像**不随附**这些模型，首次启用/手动下载时从用户配置的加速镜像（默认 `hf-mirror.com` 社区镜像）或 GitHub 官方源下载到数据卷 `/data/models/insightface`；镜像只提供下载加速，不改变模型许可，请自行确认使用场景符合模型许可。
 - **第三方运行时组件**：Flask、requests、Pillow、pillow-heif、psycopg2、gunicorn、psutil、NumPy、ONNX Runtime、OpenCV、scikit-image、SciPy、exiftool、PostgreSQL 等遵循各自许可证。
 
 如果你再次分发或以本项目为基础发布新版本，请保留 `LICENSE` 与 `NOTICE.md`，并在说明中注明对 InkTime、GeoNames 与 InsightFace 的致谢；如涉及人脸模型的商业用途，请先取得 InsightFace 模型授权。

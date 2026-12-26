@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.4.0] - 2026-12-26
+
+### Added
+
+- 人脸模型下载默认改用 Hugging Face 镜像加速：默认 `download_accelerator_url=https://hf-mirror.com`，可改成其他 HF 兼容镜像，留空则回退 GitHub 官方 zip；国内网络无需再直连 GitHub 下载模型。
+- 加速源只下载 InsightFace 识别所需的检测+识别模型文件（`buffalo_sc`/`buffalo_s` 约 16MB、`buffalo_l` 约 191MB、`antelopev2` 约 278MB），不再下载关键点/年龄性别等未使用的模型。
+- 人脸设置新增“下载模型”按钮：不需要先启用人脸识别；点击后先保存当前设置，再后台下载当前模型包，并实时显示进度、已下载/总量、下载速度、当前文件与失败原因。
+- 新增 `GET /api/faces/model/status` 和 `POST /api/faces/model/download`；手动下载与自动加载共用下载状态和进度。
+- 加速源清单：`buffalo_sc` 使用 `WePrompt/buffalo_sc`，`buffalo_s`/`buffalo_l` 使用 `deepghs/insightface`，`antelopev2` 使用 `Arpit-Bansal/insightface_models`（均为 Hugging Face 仓库，通过配置的镜像根地址访问）。
+
+### Changed
+
+- 人脸模型下载支持“加速地址 + HTTP/HTTPS 代理”同时配置；加速下载失败可在界面看到原因，已有完整模型时跳过重复下载。
+- 下载时按检测+识别文件逐个校验；只有模型文件齐全才标记为已安装。
+- 日志简洁模式会把模型下载失败的长错误折叠为“请检查加速地址或代理，详情请切换到调试模式”，下载来源和进度日志也做友好化显示。
+- 端到端测试扩展到 160 项，新增加速地址默认值/规范化/非法拒绝、模型状态接口、手动下载启动与失败状态等校验。
+
+### Notes
+
+- 已实测从 `hf-mirror.com` 下载 `buffalo_sc`（约 16MB）成功，并可用下载后的模型实际加载 InsightFace、识别测试图片中的人脸；下载速度取决于用户网络/代理。
+- 默认镜像 `hf-mirror.com` 为社区镜像，可自行更换；模型文件许可仍以 InsightFace 上游声明为准（预训练模型仅限非商业研究用途）。
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

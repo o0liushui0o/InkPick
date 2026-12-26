@@ -194,40 +194,305 @@ def _safe_proxy_label(proxy_url: str) -> str:
         return "已配置代理"
 
 
-def _ensure_face_model_pack(pack: str, proxy_url: str = "") -> Path:
-    """Download the InsightFace model pack ourselves so a proxy can be used.
+# 加速源只下载 InsightFace 检测/识别所需的两个模型文件；官方 zip 里其它
+# 关键点/年龄性别模型不在本应用的 allowed_modules 中，下载它们只会浪费流量。
+# 每个来源都是 Hugging Face 兼容仓库：<accelerator>/<repo>/resolve/main/<path>。
+_MODEL_PACK_FILES = {
+    "buffalo_sc": {
+        "repo": "WePrompt/buffalo_sc",
+        "prefix": "",
+        "files": [("det_500m.onnx", 2524817), ("w600k_mbf.onnx", 13616099)],
+    },
+    "buffalo_s": {
+        "repo": "deepghs/insightface",
+        "prefix": "buffalo_s",
+        "files": [("det_500m.onnx", 2524817), ("w600k_mbf.onnx", 13616099)],
+    },
+    "buffalo_l": {
+        "repo": "deepghs/insightface",
+        "prefix": "buffalo_l",
+        "files": [("det_10g.onnx", 16923827), ("w600k_r50.onnx", 174383860)],
+    },
+    "antelopev2": {
+        "repo": "Arpit-Bansal/insightface_models",
+        "prefix": "antelopev2",
+        "files": [("scrfd_10g_bnkps.onnx", 16923827), ("glintr100.onnx", 260665334)],
+    },
+}
+_OFFICIAL_ZIP_SIZES = {
+    "buffalo_sc": 14969382,
+    "buffalo_s": 127607557,
+    "buffalo_l": 288621354,
+    "antelopev2": 360662982,
+}
 
-    InsightFace's downloader calls requests without proxy options. We download
-    to the same location before FaceAnalysis initializes, then FaceAnalysis
-    finds the extracted folder and skips its own download. The proxy setting
-    is only applied to this model download, not to VLM API requests.
-    """
-    root = config.FACE_MODEL_DIR
-    models_dir = root / "models"
-    pack_dir = models_dir / pack
-    if pack_dir.exists():
-        if pack_dir.is_dir() and any(pack_dir.rglob("*.onnx")):
-            return pack_dir
-        if pack_dir.is_dir():
-            shutil.rmtree(pack_dir, ignore_errors=True)
+_MODEL_DOWNLOAD_STATE_LOCK = threading.Lock()
+_MODEL_DOWNLOAD_LOCK = threading.Lock()
+_MANUAL_DOWNLOAD_LOCK = threading.Lock()
+_MODEL_DOWNLOAD_STATE: dict[str, Any] = {
+    "state": "idle",
+    "pack": None,
+    "source": "",
+    "accelerator_url": "",
+    "current_file": "",
+    "file_index": 0,
+    "files_total": 0,
+    "downloaded_bytes": 0,
+    "total_bytes": 0,
+    "percent": 0.0,
+    "speed_bps": 0.0,
+    "message": "",
+    "error": None,
+    "started_at": None,
+    "finished_at": None,
+}
+_MODEL_DOWNLOAD_SPEED = {"t": None, "bytes": 0, "bps": 0.0}
+
+
+def _model_pack_dir(pack: str) -> Path:
+    return config.FACE_MODEL_DIR / "models" / pack
+
+
+def _model_pack_ready(pack: str) -> bool:
+    pack_dir = _model_pack_dir(pack)
+    spec = _MODEL_PACK_FILES.get(pack)
+    if not spec:
+        return pack_dir.is_dir() and any(pack_dir.rglob("*.onnx"))
+    try:
+        return all(
+            (pack_dir / name).is_file() and (pack_dir / name).stat().st_size > 0
+            for name, _ in spec["files"]
+        )
+    except OSError:
+        return False
+
+
+def model_pack_installed(pack: str) -> bool:
+    return _model_pack_ready(pack)
+
+
+def _normalize_proxy_url(proxy_url: str) -> str:
+    proxy = str(proxy_url or "").strip()
+    if not proxy:
+        return ""
+    if "://" not in proxy:
+        proxy = "http://" + proxy
+    parsed = urllib.parse.urlsplit(proxy)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.port:
+        raise ValueError("模型下载代理格式应为 http://主机:端口")
+    return proxy
+
+
+def _normalize_accelerator_url(accelerator_url: str) -> str:
+    url = str(accelerator_url or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        url = "https://" + url
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("模型下载加速地址仅支持 http:// 或 https://")
+    return url.rstrip("/")
+
+
+def model_download_status() -> dict:
+    with _MODEL_DOWNLOAD_STATE_LOCK:
+        return dict(_MODEL_DOWNLOAD_STATE)
+
+
+def _begin_download_state(
+    pack: str,
+    source: str,
+    accelerator_url: str,
+    total_bytes: int,
+    files_total: int,
+    phase: str = "downloading",
+    message: str = "准备下载",
+) -> None:
+    with _MODEL_DOWNLOAD_STATE_LOCK:
+        _MODEL_DOWNLOAD_SPEED.update(t=None, bytes=0, bps=0.0)
+        _MODEL_DOWNLOAD_STATE.update(
+            state=phase,
+            pack=pack,
+            source=source,
+            accelerator_url=accelerator_url,
+            current_file="",
+            file_index=0,
+            files_total=int(files_total),
+            downloaded_bytes=0,
+            total_bytes=int(total_bytes or 0),
+            percent=0.0,
+            speed_bps=0.0,
+            message=message,
+            error=None,
+            started_at=time.time(),
+            finished_at=None,
+        )
+
+
+def _emit_download(
+    downloaded: int,
+    total: int,
+    *,
+    phase: str | None = None,
+    current_file: str | None = None,
+    file_index: int | None = None,
+    files_total: int | None = None,
+    message: str | None = None,
+) -> None:
+    downloaded = max(0, int(downloaded))
+    total = max(0, int(total))
+    now = time.monotonic()
+    with _MODEL_DOWNLOAD_STATE_LOCK:
+        state = _MODEL_DOWNLOAD_STATE
+        if phase:
+            state["state"] = phase
+        state["downloaded_bytes"] = downloaded
+        state["total_bytes"] = total
+        if current_file is not None:
+            state["current_file"] = current_file
+        if file_index is not None:
+            state["file_index"] = int(file_index)
+        if files_total is not None:
+            state["files_total"] = int(files_total)
+        if message is not None:
+            state["message"] = message
+        if total > 0:
+            state["percent"] = round(min(100.0, max(0.0, downloaded * 100.0 / total)), 1)
+        elif phase in ("extracting", "done"):
+            state["percent"] = 100.0
+        if state["state"] == "downloading":
+            ref = _MODEL_DOWNLOAD_SPEED
+            if ref["t"] is None:
+                ref["t"] = now
+                ref["bytes"] = downloaded
+            else:
+                elapsed = now - ref["t"]
+                if elapsed >= 0.25:
+                    instant = max(0.0, (downloaded - ref["bytes"]) / elapsed)
+                    ref["bps"] = instant if ref["bps"] <= 0 else ref["bps"] * 0.7 + instant * 0.3
+                    ref["t"] = now
+                    ref["bytes"] = downloaded
+                    state["speed_bps"] = ref["bps"]
         else:
-            pack_dir.unlink()
+            state["speed_bps"] = 0.0
+            if phase in ("extracting",):
+                state["percent"] = 100.0 if total <= 0 else round(min(100.0, downloaded * 100.0 / total), 1)
+
+
+def _finish_download(pack: str, ok: bool, error: str | None = None) -> None:
+    with _MODEL_DOWNLOAD_STATE_LOCK:
+        state = _MODEL_DOWNLOAD_STATE
+        if state.get("pack") != pack:
+            return
+        state["speed_bps"] = 0.0
+        state["finished_at"] = time.time()
+        if ok:
+            state["state"] = "done"
+            state["percent"] = 100.0
+            state["message"] = f"模型已下载：{pack}"
+            state["error"] = None
+        else:
+            state["state"] = "failed"
+            state["message"] = "下载失败"
+            state["error"] = str(error or "未知错误")
+
+
+def _install_model_pack(tmp_dir: Path, pack_dir: Path, pack: str) -> Path:
+    if pack_dir.exists():
+        if _model_pack_ready(pack):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return pack_dir
+        shutil.rmtree(pack_dir, ignore_errors=True)
+    os.replace(tmp_dir, pack_dir)
+    if not _model_pack_ready(pack):
+        shutil.rmtree(pack_dir, ignore_errors=True)
+        raise RuntimeError("模型文件不完整（缺少检测或识别模型）")
+    return pack_dir
+
+
+def _download_from_mirror(pack: str, accelerator: str, proxies, tmp_dir: Path) -> int:
+    spec = _MODEL_PACK_FILES[pack]
+    files = spec["files"]
+    total = sum(int(size) for _, size in files)
+    downloaded = 0
+    last_log_pct = -1
+    for index, (filename, expected_size) in enumerate(files, 1):
+        path = "/".join(part for part in (spec.get("prefix") or "", filename) if part)
+        url = f"{accelerator}/{spec['repo']}/resolve/main/{path}"
+        _emit_download(
+            downloaded,
+            total,
+            phase="downloading",
+            current_file=filename,
+            file_index=index,
+            files_total=len(files),
+            message="正在下载",
+        )
+        with requests.get(
+            url,
+            stream=True,
+            timeout=(20, 300),
+            proxies=proxies,
+            headers={"User-Agent": "InkPick"},
+        ) as response:
+            response.raise_for_status()
+            header_size = int(response.headers.get("content-length") or 0)
+            if header_size and expected_size and header_size != expected_size:
+                logger.warning(
+                    "模型文件大小与清单不一致：%s（%s != %s）", filename, header_size, expected_size
+                )
+            part_path = tmp_dir / f"{filename}.part"
+            with part_path.open("wb") as fh:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    _emit_download(
+                        downloaded,
+                        total,
+                        phase="downloading",
+                        current_file=filename,
+                        file_index=index,
+                        files_total=len(files),
+                        message="正在下载",
+                    )
+                    pct = int(downloaded * 100 / total) if total else 0
+                    if pct >= last_log_pct + 10:
+                        last_log_pct = pct
+                        logger.info(
+                            "人脸模型下载中：%s %s%%（%s）", pack, min(pct, 100), filename
+                        )
+            if part_path.stat().st_size <= 0:
+                raise RuntimeError(f"下载的文件为空：{filename}")
+            os.replace(part_path, tmp_dir / filename)
+    return total
+
+
+def _download_from_github(pack: str, proxies, models_dir: Path, tmp_dir: Path) -> Path:
     try:
         from insightface.utils import storage
 
         url = storage.model_zoo_download_url(f"{pack}.zip")
     except Exception:
         url = f"https://github.com/deepinsight/insightface/releases/download/model-zoo/{pack}.zip"
-    proxy = (proxy_url or "").strip()
-    if proxy and "://" not in proxy:
-        proxy = "http://" + proxy
-    proxies = {"http": proxy, "https": proxy} if proxy else None
-    models_dir.mkdir(parents=True, exist_ok=True)
+    total = int(_OFFICIAL_ZIP_SIZES.get(pack, 0))
     zip_path = models_dir / f"{pack}.zip"
     part_path = models_dir / f"{pack}.zip.part"
-    tmp_dir = models_dir / f"{pack}.tmp-{uuid.uuid4().hex}"
+    _emit_download(
+        0,
+        total,
+        phase="downloading",
+        current_file=f"{pack}.zip",
+        file_index=1,
+        files_total=1,
+        message="正在下载官方压缩包",
+    )
     logger.info(
-        "开始下载人脸模型：%s（%s，%s）", pack, _safe_proxy_label(proxy), url
+        "开始下载人脸模型：%s（来源：GitHub 官方，约 %.1f MB）",
+        pack,
+        (total / 1048576) if total else 0,
     )
     try:
         with requests.get(
@@ -238,7 +503,9 @@ def _ensure_face_model_pack(pack: str, proxy_url: str = "") -> Path:
             headers={"User-Agent": "InkPick"},
         ) as response:
             response.raise_for_status()
-            total = int(response.headers.get("content-length") or 0)
+            header_total = int(response.headers.get("content-length") or 0)
+            if header_total:
+                total = header_total
             done = 0
             last_pct = -1
             with part_path.open("wb") as fh:
@@ -247,39 +514,200 @@ def _ensure_face_model_pack(pack: str, proxy_url: str = "") -> Path:
                         continue
                     fh.write(chunk)
                     done += len(chunk)
+                    _emit_download(
+                        done,
+                        total,
+                        phase="downloading",
+                        current_file=f"{pack}.zip",
+                        file_index=1,
+                        files_total=1,
+                        message="正在下载官方压缩包",
+                    )
                     if total:
                         pct = int(done * 100 / total)
                         if pct >= last_pct + 10:
                             last_pct = pct
                             logger.info("人脸模型下载中：%s %s%%", pack, min(pct, 100))
+        if not part_path.exists() or part_path.stat().st_size <= 0:
+            raise RuntimeError("下载的官方模型压缩包为空")
         os.replace(part_path, zip_path)
-        tmp_dir.mkdir(parents=True, exist_ok=False)
+        _emit_download(
+            total,
+            total,
+            phase="extracting",
+            current_file=f"{pack}.zip",
+            file_index=1,
+            files_total=1,
+            message="正在解压官方压缩包",
+        )
         pack_root = tmp_dir.resolve()
         with zipfile.ZipFile(zip_path) as zf:
             for info in zf.infolist():
                 target = (tmp_dir / info.filename).resolve()
                 target.relative_to(pack_root)  # reject zip entries escaping the directory
             zf.extractall(tmp_dir)
-        if pack_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-        else:
-            os.replace(tmp_dir, pack_dir)
-        if not any(pack_dir.rglob("*.onnx")):
-            raise RuntimeError("模型包解压后未找到 ONNX 文件")
-        try:
-            zip_path.unlink()
-        except OSError:
-            pass
-        logger.info("人脸模型下载完成：%s", pack)
-        return pack_dir
-    except Exception as exc:
-        try:
-            part_path.unlink()
-        except OSError:
-            pass
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        logger.warning("人脸模型下载失败：%s（%s）", pack, exc)
+        return zip_path
+    except Exception:
+        for p in (part_path, zip_path):
+            try:
+                p.unlink()
+            except OSError:
+                pass
         raise
+
+
+def _ensure_face_model_pack(pack: str, proxy_url: str = "", accelerator_url: str = "") -> Path:
+    """Download a model pack ourselves so mirror/proxy settings can be honored."""
+    if _model_pack_ready(pack):
+        return _model_pack_dir(pack)
+    proxy = _normalize_proxy_url(proxy_url)
+    accelerator = _normalize_accelerator_url(accelerator_url)
+    with _MODEL_DOWNLOAD_LOCK:
+        if _model_pack_ready(pack):
+            return _model_pack_dir(pack)
+        spec = _MODEL_PACK_FILES.get(pack)
+        use_accel = bool(accelerator and spec)
+        source = "accelerated" if use_accel else "github"
+        if use_accel:
+            total = sum(int(size) for _, size in spec["files"])
+            files_total = len(spec["files"])
+        else:
+            total = int(_OFFICIAL_ZIP_SIZES.get(pack, 0))
+            files_total = 1
+        _begin_download_state(
+            pack,
+            source,
+            accelerator if use_accel else "",
+            total,
+            files_total,
+            phase="downloading",
+            message="正在准备下载",
+        )
+        models_dir = config.FACE_MODEL_DIR / "models"
+        pack_dir = models_dir / pack
+        tmp_dir = models_dir / f"{pack}.tmp-{uuid.uuid4().hex}"
+        zip_path: Path | None = None
+        logger.info(
+            "开始下载人脸模型：%s（来源：%s，约 %.1f MB）",
+            pack,
+            ("HF 镜像 " + accelerator) if use_accel else "GitHub 官方",
+            (total / 1048576) if total else 0,
+        )
+        try:
+            models_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=False)
+            proxies = {"http": proxy, "https": proxy} if proxy else None
+            if use_accel:
+                _download_from_mirror(pack, accelerator, proxies, tmp_dir)
+            else:
+                zip_path = _download_from_github(pack, proxies, models_dir, tmp_dir)
+            _emit_download(
+                total,
+                total,
+                phase="extracting",
+                message="正在校验并安装模型文件",
+            )
+            _install_model_pack(tmp_dir, pack_dir, pack)
+            if zip_path is not None:
+                try:
+                    zip_path.unlink()
+                except OSError:
+                    pass
+            _finish_download(pack, True)
+            logger.info("人脸模型下载完成：%s", pack)
+            return pack_dir
+        except Exception as exc:
+            if zip_path is not None:
+                try:
+                    zip_path.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            _finish_download(pack, False, str(exc))
+            logger.warning("人脸模型下载失败：%s（%s）", pack, exc)
+            raise
+
+
+def _manual_download_worker(pack: str, proxy: str, accelerator: str) -> None:
+    try:
+        _ensure_face_model_pack(pack, proxy, accelerator)
+        with _MODEL_DOWNLOAD_STATE_LOCK:
+            state = _MODEL_DOWNLOAD_STATE
+            if state.get("pack") == pack and state.get("state") == "preparing":
+                state.update(
+                    state="done",
+                    downloaded_bytes=state.get("total_bytes", 0),
+                    percent=100.0,
+                    speed_bps=0.0,
+                    message=f"模型已下载：{pack}",
+                    error=None,
+                    finished_at=time.time(),
+                )
+    except Exception:
+        with _MODEL_DOWNLOAD_STATE_LOCK:
+            state = _MODEL_DOWNLOAD_STATE
+            if state.get("pack") == pack and state.get("state") == "preparing":
+                state.update(
+                    state="failed",
+                    speed_bps=0.0,
+                    message="下载失败",
+                    error="模型下载失败",
+                    finished_at=time.time(),
+                )
+
+
+def start_model_download(settings: dict) -> dict:
+    """Start a background model-pack download. Works even when face is disabled."""
+    pack = str(settings.get("model_pack") or "buffalo_l")
+    proxy = _normalize_proxy_url(settings.get("download_proxy") or "")
+    accelerator = _normalize_accelerator_url(settings.get("download_accelerator_url") or "")
+    spec = _MODEL_PACK_FILES.get(pack)
+    use_accel = bool(accelerator and spec)
+    total = sum(int(size) for _, size in spec["files"]) if use_accel else int(_OFFICIAL_ZIP_SIZES.get(pack, 0))
+    files_total = len(spec["files"]) if use_accel else 1
+    with _MANUAL_DOWNLOAD_LOCK:
+        snapshot = model_download_status()
+        if snapshot.get("state") in ("preparing", "downloading", "extracting"):
+            if snapshot.get("pack") == pack:
+                return snapshot
+            raise RuntimeError("正在下载其他模型，请稍后再试")
+        if _model_pack_ready(pack):
+            with _MODEL_DOWNLOAD_STATE_LOCK:
+                _MODEL_DOWNLOAD_STATE.update(
+                    state="done",
+                    pack=pack,
+                    source="accelerated" if use_accel else "github",
+                    accelerator_url=accelerator if use_accel else "",
+                    current_file="",
+                    file_index=0,
+                    files_total=files_total,
+                    downloaded_bytes=total,
+                    total_bytes=total,
+                    percent=100.0,
+                    speed_bps=0.0,
+                    message=f"模型已下载：{pack}",
+                    error=None,
+                    started_at=None,
+                    finished_at=time.time(),
+                )
+            return model_download_status()
+        _begin_download_state(
+            pack,
+            "accelerated" if use_accel else "github",
+            accelerator if use_accel else "",
+            total,
+            files_total,
+            phase="preparing",
+            message="准备下载",
+        )
+        thread = threading.Thread(
+            target=_manual_download_worker,
+            args=(pack, proxy, accelerator),
+            name="inkpick-model-download",
+            daemon=True,
+        )
+        thread.start()
+        return model_download_status()
 
 
 class InsightFaceEngine:
@@ -290,12 +718,14 @@ class InsightFaceEngine:
         det_thresh: float,
         threads: int,
         download_proxy: str = "",
+        download_accelerator_url: str = "",
     ):
         self.model_pack = model_pack
         self.det_size = int(det_size)
         self.det_thresh = float(det_thresh)
         self.threads = max(1, int(threads))
         self.download_proxy = str(download_proxy or "").strip()
+        self.download_accelerator_url = str(download_accelerator_url or "").strip()
         self.app = None
 
     def load(self) -> None:
@@ -312,7 +742,7 @@ class InsightFaceEngine:
         from insightface.app import FaceAnalysis
 
         config.FACE_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        _ensure_face_model_pack(self.model_pack, self.download_proxy)
+        _ensure_face_model_pack(self.model_pack, self.download_proxy, self.download_accelerator_url)
         self.app = FaceAnalysis(
             name=self.model_pack,
             root=str(config.FACE_MODEL_DIR),
@@ -1240,6 +1670,7 @@ class FaceManager:
             det_thresh=float(settings.get("det_score_threshold") or 0.5),
             threads=int(settings.get("threads") or 1),
             download_proxy=str(settings.get("download_proxy") or ""),
+            download_accelerator_url=str(settings.get("download_accelerator_url") or ""),
         )
 
     def _drop_engine(self) -> None:

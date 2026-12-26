@@ -124,6 +124,10 @@ def main() -> None:
     sp = settings["settings"]["prompts"]
     dp = defaults["settings"]["prompts"]
     ok(settings["settings"]["face"]["enabled"] is False, "face recognition default disabled")
+    ok(
+        settings["settings"]["face"].get("download_accelerator_url") == "https://hf-mirror.com",
+        "default model download accelerator configured",
+    )
     ok(sp == dp, "default prompts equal InkTime extracted prompts")
     ok("值得回忆度" in sp["scoring_system"] and "beauty_score" in sp["scoring_system"], "scoring prompt has original standards")
     ok("旁白" in sp["side_system"] or "电子相框" in sp["side_system"], "side caption prompt has original standards")
@@ -364,6 +368,18 @@ def main() -> None:
     ok(code == 400, "invalid face model download proxy rejected")
     code, d = api("/api/settings/face", "PUT", {"download_proxy": ""})
     ok(code == 200 and d["settings"].get("download_proxy") == "", "face model download proxy cleared")
+    code, d = api("/api/settings/face", "PUT", {"download_accelerator_url": "hf-mirror.com/"})
+    ok(
+        code == 200 and d["settings"].get("download_accelerator_url") == "https://hf-mirror.com",
+        "face model download accelerator normalizes host",
+    )
+    code, d = api("/api/settings/face", "PUT", {"download_accelerator_url": "ftp://127.0.0.1"})
+    ok(code == 400, "invalid face model download accelerator rejected")
+    code, d = api("/api/faces/model/status")
+    ok(
+        code == 200 and isinstance(d.get("download"), dict) and d.get("installed") is False,
+        "face model download status endpoint works",
+    )
 
     def wait_face_done(expected_done: int, timeout: float = 90) -> dict:
         deadline2 = time.time() + timeout
@@ -482,6 +498,37 @@ def main() -> None:
         "resource_guard_enabled": True, "memory_threshold_percent": 85.0,
         "cpu_threshold_percent": 80.0, "min_free_memory_mb": 256, "guard_resume_seconds": 30,
     })
+
+    # 15b. manual model download: deterministic failure via unroutable local proxy-like URL
+    code, d = api("/api/settings/face", "PUT", {
+        "model_pack": "buffalo_sc", "download_accelerator_url": "http://127.0.0.1:1",
+    })
+    ok(code == 200, "select small pack + localhost accelerator for download test")
+    code, d = api("/api/faces/model/download", "POST", {})
+    ok(
+        code == 200 and d.get("model_pack") == "buffalo_sc"
+        and d["download"].get("state") in ("preparing", "downloading"),
+        "manual face model download starts",
+    )
+    failed = False
+    last_download = {}
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        code, d = api("/api/faces/model/status")
+        last_download = d.get("download") or {}
+        if last_download.get("state") in ("failed", "done"):
+            failed = last_download.get("state") == "failed"
+            break
+        time.sleep(0.5)
+    ok(failed, f"manual face model download reports failure: {last_download.get('state')}")
+    ok(d.get("installed") is False, "failed manual download does not mark model installed")
+    code, d = api("/api/settings/face", "PUT", {
+        "model_pack": "buffalo_l", "download_accelerator_url": "https://hf-mirror.com",
+    })
+    ok(
+        code == 200 and d["settings"].get("model_pack") == "buffalo_l",
+        "restore model pack after manual download test",
+    )
 
     # 16. DB down/up detection
     docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER

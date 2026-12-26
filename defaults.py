@@ -60,6 +60,7 @@ DEFAULT_SETTINGS: dict = {
         "enabled": False,
         "require_before_analysis": False,
         "model_pack": "buffalo_l",
+        "download_accelerator_url": "https://hf-mirror.com",
         "download_proxy": "",
         "match_threshold": 0.42,
         "cluster_threshold": 0.38,
@@ -133,22 +134,22 @@ FACE_MODEL_PACKS = [
     {
         "key": "buffalo_sc",
         "label": "buffalo_sc · 极轻量",
-        "note": "模型包约 14MB，下载和内存占用最小；精度最低，适合极低配 NAS 或先试用",
+        "note": "加速源只下载识别必需的检测+识别模型（约 16MB）；官方完整 zip 约 14MB。精度最低，适合极低配 NAS 或先试用",
     },
     {
         "key": "buffalo_s",
         "label": "buffalo_s · 轻量",
-        "note": "模型包约 122MB，速度较快；跨年龄识别相对弱一些",
+        "note": "加速源只下载识别必需的检测+识别模型（约 16MB）；官方完整 zip 约 122MB。速度较快，跨年龄识别相对弱一些",
     },
     {
         "key": "buffalo_l",
         "label": "buffalo_l · 均衡（推荐）",
-        "note": "模型包约 275MB，SCRFD + ResNet50，速度与精度均衡；适合大多数家庭相册",
+        "note": "加速源只下载识别必需的检测+识别模型（约 191MB）；官方完整 zip 约 275MB。SCRFD + ResNet50，速度与精度均衡；适合大多数家庭相册",
     },
     {
         "key": "antelopev2",
         "label": "antelopev2 · 高精度",
-        "note": "模型包约 344MB，SCRFD + ResNet100，更慢、更占内存；宝宝跨年龄变化大时可尝试",
+        "note": "加速源只下载识别必需的检测+识别模型（约 278MB）；官方完整 zip 约 344MB。SCRFD + ResNet100，更慢、更占内存；宝宝跨年龄变化大时可尝试",
     },
 ]
 VALID_FACE_MODEL_PACKS = {p["key"] for p in FACE_MODEL_PACKS}

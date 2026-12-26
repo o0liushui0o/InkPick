@@ -322,6 +322,12 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
   font-size: 12.5px; white-space: nowrap;
 }
 .summary-chips b { color: var(--muted); font-weight: 600; }
+.face-download-box {
+  margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border-soft);
+  border-radius: 10px; background: var(--panel-2);
+}
+.face-download-box .form-row { align-items: center; }
+.face-download-box .progress { margin-top: 8px; }
 .log-mode-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   margin: 10px 0 0; padding: 10px 12px; border: 1px solid var(--border-soft);
