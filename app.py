@@ -133,6 +133,10 @@ def _bootstrap() -> None:
         jobs.recover_orphans()
     except Exception:
         logger.exception("recover_orphans failed")
+    try:
+        db.reconcile_frame_displayed()
+    except Exception:
+        logger.exception("reconcile frame displayed flags failed")
     if not config.DISABLE_BACKGROUND:
         job_manager.start()
         scheduler.start()

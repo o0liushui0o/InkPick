@@ -688,6 +688,33 @@ def main() -> None:
         code == 200 and ph.get("photo", {}).get("frame_displayed") is True,
         "automatically selected frame photo is marked displayed",
     )
+    # Existing frame dates from older versions may have no flags.  A restart
+    # must rebuild used-photo flags from frame_outputs.
+    cp = subprocess.run(
+        f'{docker_cmd} exec {DB_CONTAINER} psql -U inkpick -d inkpick -v ON_ERROR_STOP=1 '
+        f'-c "UPDATE photos SET frame_displayed=FALSE, frame_displayed_at=NULL;"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0, "clear frame displayed flags for backfill test")
+    cp = subprocess.run(f"{docker_cmd} restart {APP_CONTAINER}", shell=True, capture_output=True, text=True)
+    ok(cp.returncode == 0, "restart app for displayed-flag backfill")
+    backfilled = False
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            code, d = api("/healthz", timeout=15)
+            if code == 200 and d.get("db") == "connected":
+                backfilled = True
+                break
+        except Exception:
+            pass
+        time.sleep(2)
+    ok(backfilled, "app recovers after displayed-flag backfill restart")
+    code, ph = api(f"/api/photos/{today_row.get('local', {}).get('photo_id')}")
+    ok(
+        code == 200 and ph.get("photo", {}).get("frame_displayed") is True,
+        "startup backfills displayed flags from existing frame outputs",
+    )
     code, png = api(f"/api/inkframe/preview/{today_s}.png")
     ok(code == 200 and isinstance(png, bytes) and png.startswith(b"\x89PNG\r\n\x1a\n"), "frame preview PNG is available")
     code, bin_data = api(f"/api/inkframe/bin/{today_s}.bin")
@@ -704,8 +731,8 @@ def main() -> None:
         nibbles.add(b & 0x0F)
     ok(nibbles <= {0, 1, 2, 3, 5, 6}, "4bpp .bin uses only E6 palette nibbles")
     before_pick = dict(today_row.get("local") or {})
-    # Reset exactly one non-current photo to un-displayed.  The manual reselect
-    # must consume that un-displayed photo and keep it un-displayed afterward.
+    # Reset exactly one non-current photo to un-displayed.  Manual reselect
+    # consumes it and books the replacement (it becomes displayed).
     all_photos = get_photos("page_size=100").get("items") or []
     reset_photo = next(
         (p for p in all_photos
@@ -742,8 +769,18 @@ def main() -> None:
     ok(new_pick.get("photo_id") == reset_id, "manual reselect prefers the un-displayed photo")
     code, ph2 = api(f"/api/photos/{reset_id}")
     ok(
-        code == 200 and ph2.get("photo", {}).get("frame_displayed") is False,
-        "manual reselect keeps the replacement photo un-displayed",
+        code == 200 and ph2.get("photo", {}).get("frame_displayed") is True,
+        "manual reselect marks the replacement photo displayed",
+    )
+    old_still_used = sum(
+        1 for row in (last_st.get("dates") or [])
+        if (row.get("local") or {}).get("photo_id") == before_pick.get("photo_id")
+        and row.get("date") != today_s
+    )
+    code, old_ph = api(f"/api/photos/{before_pick.get('photo_id')}")
+    ok(
+        code == 200 and old_ph.get("photo", {}).get("frame_displayed") is (old_still_used > 0),
+        "replaced photo is released unless another frame date still uses it",
     )
     code, remote_bin2 = webdav_get(f"{today_s}.bin")
     ok(code == 200 and len(remote_bin2) == 192000 and remote_bin2 != remote_bin, "reselect overwrites the Nutstore date file")

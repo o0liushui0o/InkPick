@@ -484,6 +484,28 @@ def mark_frame_displayed(photo_id: int) -> None:
         )
 
 
+def reconcile_frame_displayed() -> None:
+    """Make frame_displayed exactly reflect photos used by any frame_output.
+
+    Future date outputs reserve their photo immediately.  A photo replaced by a
+    manual reselect becomes un-displayed only when no other date still uses it.
+    """
+    ensure_schema()
+    with conn() as c:
+        cur = c.cursor()
+        cur.execute(
+            "UPDATE photos p SET frame_displayed = TRUE, "
+            "frame_displayed_at = COALESCE(p.frame_displayed_at, now()), updated_at = now() "
+            "WHERE p.frame_displayed = FALSE "
+            "AND EXISTS (SELECT 1 FROM frame_outputs fo WHERE fo.photo_id = p.id)"
+        )
+        cur.execute(
+            "UPDATE photos p SET frame_displayed = FALSE, frame_displayed_at = NULL, updated_at = now() "
+            "WHERE p.frame_displayed = TRUE "
+            "AND NOT EXISTS (SELECT 1 FROM frame_outputs fo WHERE fo.photo_id = p.id)"
+        )
+
+
 def list_frame_outputs(start_date, end_date) -> list[dict]:
     ensure_schema()
     with conn() as c:

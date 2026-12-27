@@ -969,6 +969,10 @@ class FrameManager:
             total=days, completed=0, failed=0, percent=0.0,
         )
         try:
+            try:
+                db.reconcile_frame_displayed()
+            except Exception as exc:
+                logger.warning("电子相框：预同步已展示状态失败：%s", exc)
             client = _webdav_client(frame_settings)
             client.ensure_directory()
             files = client.list_files()
@@ -1006,7 +1010,7 @@ class FrameManager:
                     progress_note=f"{completed_days}/{days}",
                 )
                 rec = self._generate_and_upload(
-                    prompt_date, settings, client, mark_displayed=True,
+                    prompt_date, settings, client,
                     allow_outside_window=allow_outside_window,
                 )
                 summary["generated"].append(prompt_date.isoformat())
@@ -1091,7 +1095,6 @@ class FrameManager:
         client: WebDAVClient,
         *,
         exclude_ids: Optional[set[int]] = None,
-        mark_displayed: bool = False,
         allow_outside_window: bool = False,
     ) -> dict:
         result = generate_for_date(
@@ -1104,7 +1107,7 @@ class FrameManager:
         _atomic_write(bin_path, result["bin_data"])
         _atomic_write(preview_path, result["preview_data"])
         item = result["item"]
-        result["selection_json"]["mark_displayed"] = mark_displayed
+        result["selection_json"]["mark_displayed"] = True
         rec = {
             "photo_id": item.get("id"),
             "photo_path": item.get("path") or "",
@@ -1120,11 +1123,13 @@ class FrameManager:
             "uploaded_at": _uploaded_at(),
         }
         db.upsert_frame_output(target, rec)
-        if mark_displayed:
-            try:
-                db.mark_frame_displayed(item.get("id"))
-            except Exception as exc:
-                logger.warning("电子相框：照片 %s 标记已展示失败：%s", item.get("id"), exc)
+        # Every booked date (auto or manual) reserves its photo immediately.
+        # Rebuilding from frame_outputs also releases a replaced photo when no
+        # other date still uses it.
+        try:
+            db.reconcile_frame_displayed()
+        except Exception as exc:
+            logger.warning("电子相框：同步已展示状态失败：%s", exc)
         return {"filename": filename, "photo_filename": item.get("filename"), "bin_size": len(result["bin_data"])}
 
     def _invalidate_remote(self) -> None:
