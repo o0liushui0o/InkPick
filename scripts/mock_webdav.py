@@ -13,9 +13,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
 
 FILES: dict[str, bytes] = {
-    # The blank screen file is part of the real Nutstore directory and must
-    # survive every cleanup run.
-    "今日留白.bin": bytes([0x11]) * (480 * 800 // 2),
     # An obviously expired date file, to verify cleanup.
     "2000-01-01.bin": b"\x00" * 16,
 }

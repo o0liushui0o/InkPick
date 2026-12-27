@@ -58,7 +58,8 @@ def _set_job(job_id: int, **fields) -> None:
 
 
 def _process_target(job_id: int, target: dict, settings: dict, channels: list[dict],
-                    cancel_check: Optional[Callable[[], bool]] = None) -> tuple[str, str | None]:
+                    cancel_check: Optional[Callable[[], bool]] = None,
+                    allow_outside_window: bool = False) -> tuple[str, str | None]:
     photo_id = target["id"]
     path = Path(str(target["path"]))
     filename = target.get("filename") or path.name
@@ -85,7 +86,10 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
             if face_state == "disabled":
                 log("人脸识别未启用，跳过等待直接分析")
         face_context = faces.photo_face_context(photo_id) if face_enabled else ""
-        rec = analyzer.analyze_photo(path, settings, channels, log=log, face_context=face_context)
+        rec = analyzer.analyze_photo(
+            path, settings, channels, log=log, face_context=face_context,
+            allow_outside_window=allow_outside_window,
+        )
         with db.conn() as c:
             cur = c.cursor()
             cur.execute(
@@ -348,6 +352,12 @@ class JobManager:
         channels = [ch for ch in channels if ch.get("base_url") and ch.get("model_name")]
         if not channels:
             raise RuntimeError("没有启用的模型渠道，请先在控制台添加并启用至少一个渠道")
+        allow_outside_window = bool(options.get("allow_outside_window"))
+        channels = analyzer.available_channels(channels, allow_outside_window=allow_outside_window)
+        if not channels:
+            raise RuntimeError("当前时间段没有处于可用时段的模型渠道；请调整可用时段，或手动确认费用后重试")
+        if allow_outside_window:
+            job_log(job_id, "info", "已确认在非可用时段使用 AI 渠道，本任务将使用全部启用渠道")
 
         try:
             concurrency = int(options.get("concurrency") if options.get("concurrency") is not None else analysis_settings.get("concurrency") or 1)
@@ -371,6 +381,7 @@ class JobManager:
                     fut = executor.submit(
                         _process_target, job_id, t, settings, channels,
                         lambda jid=job_id: self._is_cancel_requested(jid),
+                        allow_outside_window,
                     )
                     pending[fut] = t
                 if not pending:

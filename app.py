@@ -449,6 +449,29 @@ def api_channels_list():
     return jsonify(channels=[db.channel_public(r) for r in rows])
 
 
+@app.get("/api/ai/availability")
+def api_ai_availability():
+    channels = [
+        ch for ch in db.list_channels(only_enabled=True)
+        if ch.get("base_url") and ch.get("model_name")
+    ]
+    now = datetime.now()
+    rows = []
+    for ch in channels:
+        ok = analyzer.channel_available(ch, now)
+        rows.append({
+            "id": ch.get("id"),
+            "name": ch.get("name") or ch.get("model_name") or "",
+            "available": ok,
+        })
+    return jsonify(
+        enabled_count=len(channels),
+        available_count=sum(1 for r in rows if r["available"]),
+        available=any(r["available"] for r in rows),
+        channels=rows,
+    )
+
+
 @app.get("/api/providers")
 def api_providers():
     return jsonify(providers=defaults.PROVIDERS)
@@ -497,6 +520,8 @@ def _channel_payload(body: dict, existing: dict | None = None) -> dict:
         if eb is not None and not isinstance(eb, dict):
             raise ValueError("extra_body 必须是 JSON 对象")
         out["extra_body"] = eb
+    if "availability" in body:
+        out["availability"] = analyzer.parse_availability_rules(body.get("availability"))
     if "api_key" in body:
         val = body["api_key"]
         if val:
@@ -524,6 +549,7 @@ def _channel_payload(body: dict, existing: dict | None = None) -> dict:
             "temperature_side": out.get("temperature_side", 0.7),
             "extra_headers": out.get("extra_headers"),
             "extra_body": out.get("extra_body"),
+            "availability": out.get("availability") or [],
             "note": out.get("note", ""),
         }
     if not str(merged.get("base_url") or "").strip():
@@ -551,8 +577,8 @@ def api_channels_create():
             cur = c.cursor(cursor_factory=RealDictCursor)
             cur.execute(
                 "INSERT INTO channels(name, provider, base_url, api_key, model_name, priority, enabled, "
-                "timeout_sec, temperature_main, temperature_side, extra_headers, extra_body, note) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                "timeout_sec, temperature_main, temperature_side, extra_headers, extra_body, availability, note) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
                 (
                     data.get("name"),
                     data.get("provider"),
@@ -566,6 +592,7 @@ def api_channels_create():
                     float(data.get("temperature_side", 0.7)),
                     Json(data.get("extra_headers")) if data.get("extra_headers") is not None else None,
                     Json(data.get("extra_body")) if data.get("extra_body") is not None else None,
+                    Json(data.get("availability") or []),
                     data.get("note"),
                 ),
             )
@@ -587,13 +614,14 @@ def api_channels_update(cid: int):
             data = _channel_payload(_body(), dict(existing))
             fields = [
                 "name", "provider", "base_url", "api_key", "model_name", "priority", "enabled",
-                "timeout_sec", "temperature_main", "temperature_side", "extra_headers", "extra_body", "note",
+                "timeout_sec", "temperature_main", "temperature_side", "extra_headers", "extra_body",
+                "availability", "note",
             ]
             sets = ", ".join(f"{f} = %s" for f in fields)
             vals = []
             for f in fields:
                 v = data.get(f)
-                if f in ("extra_headers", "extra_body") and v is not None:
+                if f in ("extra_headers", "extra_body", "availability") and v is not None:
                     v = Json(v)
                 vals.append(v)
             vals.append(cid)
@@ -861,6 +889,8 @@ def api_albums_analyze(aid: int):
         options["concurrency"] = int(body["concurrency"])
     if body.get("batch_limit") is not None:
         options["batch_limit"] = int(body["batch_limit"])
+    if _to_bool(body.get("allow_outside_window"), False):
+        options["allow_outside_window"] = True
     job_id = job_manager.enqueue("album", [aid], options)
     return jsonify(job_id=job_id)
 
@@ -901,6 +931,8 @@ def api_jobs_create():
             if bval < 0:
                 raise ValueError("batch_limit 不能为负数")
             clean_options["batch_limit"] = bval
+        if _to_bool(options.get("allow_outside_window"), False):
+            clean_options["allow_outside_window"] = True
         if kind == "album" and not album_ids:
             return _bad("相册分析需要指定 album_ids")
         job_id = job_manager.enqueue(kind, album_ids or None, clean_options)
@@ -921,7 +953,7 @@ def api_jobs_detail(jid: int):
             "SELECT id, ts, level, message FROM job_logs WHERE job_id = %s ORDER BY id DESC LIMIT 1000",
             (jid,),
         )
-        logs = [dict(r) for r in reversed(cur.fetchall())]
+        logs = [dict(r) for r in cur.fetchall()]
     return jsonify(job=dict(job), logs=logs)
 
 
@@ -1057,7 +1089,6 @@ def api_inkframe_status():
         enabled=bool(pf.get("enabled")),
         webdav_configured=inkframe._webdav_configured(pf),
         webdav_directory=pf.get("webdav_directory") or "",
-        blank_present=bool(remote_files and inkframe.BLANK_FILENAME in remote_files),
         remote_error=remote_error,
         state=inkframe.manager.status(),
         dates=rows,
@@ -1069,7 +1100,10 @@ def api_inkframe_run():
     pf = db.get_settings().get("photo_frame") or {}
     if not inkframe._webdav_configured(pf):
         return _bad("请先填写坚果云 WebDAV 地址、账号和应用密码")
-    queued = inkframe.manager.enqueue_daily(manual=True)
+    body = _body()
+    queued = inkframe.manager.enqueue_daily(
+        manual=True, allow_outside_window=_to_bool(body.get("allow_outside_window"), False)
+    )
     return jsonify(queued=queued, state=inkframe.manager.status()), 202
 
 
@@ -1086,7 +1120,10 @@ def api_inkframe_reselect():
         days = max(1, int(pf.get("days_ahead") or 30))
         if target not in inkframe._window_dates(days, date.today()):
             return _bad("只能重新选择未来窗口内的日期")
-        queued = inkframe.manager.enqueue_reselect(target.isoformat(), manual=True)
+        queued = inkframe.manager.enqueue_reselect(
+            target.isoformat(), manual=True,
+            allow_outside_window=_to_bool(body.get("allow_outside_window"), False),
+        )
         return jsonify(queued=queued, state=inkframe.manager.status()), 202
     except ValueError as exc:
         return _bad(str(exc))
@@ -1388,6 +1425,11 @@ def _photo_filters(args) -> tuple[str, list]:
     if face_status in ("pending", "processing", "done", "failed"):
         where.append("p.face_status = %s")
         params.append(face_status)
+    displayed = val("displayed")
+    if displayed in ("yes", "true", "1"):
+        where.append("p.frame_displayed = TRUE")
+    elif displayed in ("no", "false", "0"):
+        where.append("p.frame_displayed = FALSE")
     person_id = val("person_id")
     if person_id.isdigit():
         where.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_id = %s)")
@@ -1470,7 +1512,7 @@ def api_photos_list():
             "p.exif_date, p.exif_datetime, p.exif_city, p.exif_gps_lat, p.exif_gps_lon, "
             "p.width, p.height, p.orientation, p.model_used, p.analyzed_at, p.edited_at, "
             "p.updated_at, p.cost_seconds, p.attempts, p.error, p.file_size, "
-            "p.face_status, p.face_count, p.face_error "
+            "p.face_status, p.face_count, p.face_error, p.frame_displayed, p.frame_displayed_at "
             "FROM photos p JOIN albums a ON a.id = p.album_id "
             f"WHERE {where_sql} ORDER BY {sort} LIMIT %s OFFSET %s",
             params + [page_size, offset],
@@ -1491,7 +1533,7 @@ def api_photos_export():
             "p.exif_make, p.exif_model, p.exif_iso, p.exif_exposure_time, p.exif_f_number, p.exif_focal_length, "
             "p.exif_gps_lat, p.exif_gps_lon, p.exif_gps_alt, p.width, p.height, p.orientation, "
             "p.model_used, p.side_model_used, p.cost_seconds, p.analyzed_at, p.edited_at, p.attempts, p.error, "
-            "p.face_status, p.face_count "
+            "p.face_status, p.face_count, p.frame_displayed, p.frame_displayed_at "
             "FROM photos p JOIN albums a ON a.id = p.album_id "
             f"WHERE {where_sql} ORDER BY p.id ASC LIMIT 200000",
             params,
@@ -1503,7 +1545,7 @@ def api_photos_export():
         "exif_model", "exif_iso", "exif_exposure_time", "exif_f_number", "exif_focal_length",
         "exif_gps_lat", "exif_gps_lon", "exif_gps_alt", "width", "height", "orientation",
         "model_used", "side_model_used", "cost_seconds", "analyzed_at", "edited_at", "attempts", "error",
-        "face_status", "face_count",
+        "face_status", "face_count", "frame_displayed", "frame_displayed_at",
     ]
     buf = io.StringIO()
     buf.write("\ufeff")
@@ -1594,7 +1636,11 @@ def api_photos_analyze(pid: int):
     row = _get_photo(pid)
     if not row:
         return _bad("照片不存在", 404)
-    job_id = job_manager.enqueue("single", None, {"photo_id": pid})
+    body = _body()
+    options = {"photo_id": pid}
+    if _to_bool(body.get("allow_outside_window"), False):
+        options["allow_outside_window"] = True
+    job_id = job_manager.enqueue("single", None, options)
     return jsonify(job_id=job_id)
 
 
@@ -1864,6 +1910,17 @@ def _simple_log_lines(raw_lines: list[str]) -> list[str]:
     return output
 
 
+def _group_raw_log_lines(raw_lines: list[str]) -> list[str]:
+    """Keep multi-line traceback blocks together while determining log order."""
+    groups: list[str] = []
+    for line in raw_lines:
+        if _LOG_LINE_RE.match(line) or not groups:
+            groups.append(line)
+        else:
+            groups[-1] += "\n" + line
+    return groups
+
+
 @app.get("/api/logs")
 def api_logs():
     try:
@@ -1886,9 +1943,9 @@ def api_logs():
             content = ""
     all_lines = content.splitlines()
     if debug:
-        result = all_lines[-lines:]
+        result = list(reversed(_group_raw_log_lines(all_lines)[-lines:]))
     else:
-        result = _simple_log_lines(all_lines)[-lines:]
+        result = list(reversed(_simple_log_lines(all_lines)[-lines:]))
     return jsonify(
         lines=result,
         mode="debug" if debug else "simple",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -25,6 +27,7 @@ import faces
 pillow_heif.register_heif_opener()
 
 Image.MAX_IMAGE_PIXELS = None  # 允许超大照片，避免 DecompressionBomb 警告中断
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 模型渠道调度（带冷却与图片级 failover）
@@ -34,6 +37,133 @@ _channel_lock = threading.Lock()
 _channel_last_ok_id: Optional[int] = None
 _channel_cooldown: dict[int, float] = {}
 _channel_inflight: dict[int, int] = {}
+
+
+# ---------------------------------------------------------------------------
+# Model channel time windows
+# ---------------------------------------------------------------------------
+
+
+def _availability_minutes(raw: str, *, allow_24: bool = False) -> int:
+    value = str(raw or "").strip()
+    match = re.match(r"^(\d{1,2}):(\d{2})$", value)
+    if not match:
+        raise ValueError("时段格式应为 HH:MM，例如 18:00-09:00")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if minute > 59 or hour > 24 or (hour == 24 and (minute != 0 or not allow_24)):
+        raise ValueError("时间超出范围（结束时间可使用 24:00）")
+    return hour * 60 + minute
+
+
+def _availability_days(raw) -> list[int]:
+    if isinstance(raw, str):
+        parts = [p for p in re.split(r"[,\s]+", raw.strip()) if p]
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(p) for p in raw]
+    else:
+        raise ValueError("可用时段的星期必须是 1~7（1=周一，7=周日）")
+    days: set[int] = set()
+    for part in parts:
+        if "-" in part:
+            bits = part.split("-", 1)
+            if len(bits) != 2 or not bits[0].isdigit() or not bits[1].isdigit():
+                raise ValueError("可用时段的星期格式无效（例：1-5 或 6,7）")
+            start, end = int(bits[0]), int(bits[1])
+            if start > end or start < 1 or end > 7:
+                raise ValueError("可用时段的星期必须在 1~7 之间")
+            days.update(range(start, end + 1))
+        else:
+            if not part.isdigit() or not (1 <= int(part) <= 7):
+                raise ValueError("可用时段的星期必须在 1~7 之间")
+            days.add(int(part))
+    if not days:
+        raise ValueError("可用时段至少需要选择一天")
+    return sorted(days)
+
+
+def parse_availability_rules(raw: Any) -> list[dict]:
+    """Normalize channel time windows.
+
+    Accepts the UI's line format (``1-5 18:00-09:00``) or structured dicts.
+    Empty input means "always available".
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        parsed: list[dict] = []
+        for line in re.split(r"[\n;]+", text):
+            line = line.strip()
+            if not line:
+                continue
+            match = re.match(
+                r"^([0-9][0-9,\s-]*?)\s+(\d{1,2}:\d{2})\s*[-–~]\s*(\d{1,2}:\d{2})$",
+                line,
+            )
+            if not match:
+                raise ValueError(f"可用时段格式无效：{line}（例：1-5 18:00-09:00）")
+            days_raw, start_raw, end_raw = match.groups()
+            parsed.append({
+                "days": _availability_days(days_raw.strip()),
+                "start": start_raw,
+                "end": end_raw,
+            })
+        raw = parsed
+    if not isinstance(raw, list):
+        raise ValueError("可用时段必须是规则列表或每行一条的文本")
+    normalized: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("可用时段规则格式无效")
+        days = _availability_days(item.get("days"))
+        start = _availability_minutes(item.get("start") or "")
+        end = _availability_minutes(item.get("end") or "", allow_24=True)
+        if start == end:
+            raise ValueError("可用时段的开始和结束不能相同")
+        normalized.append({
+            "days": days,
+            "start": f"{start // 60:02d}:{start % 60:02d}",
+            "end": f"{end // 60:02d}:{end % 60:02d}",
+        })
+    return normalized
+
+
+def channel_available(ch: dict, now: Optional[datetime] = None) -> bool:
+    rules = ch.get("availability") or []
+    if not rules:
+        return True
+    try:
+        normalized = parse_availability_rules(rules)
+    except Exception:
+        logger.warning("channel %s has invalid availability rules; treating as always available", ch.get("id"))
+        return True
+    if not normalized:
+        return True
+    current = now or datetime.now()
+    day = current.isoweekday()
+    previous = 7 if day == 1 else day - 1
+    minute = current.hour * 60 + current.minute
+    for rule in normalized:
+        days = set(rule["days"])
+        start = _availability_minutes(rule["start"])
+        end = _availability_minutes(rule["end"], allow_24=True)
+        if start < end:
+            if day in days and start <= minute < end:
+                return True
+        elif start > end:
+            if (day in days and minute >= start) or (previous in days and minute < end):
+                return True
+    return False
+
+
+def available_channels(channels: list[dict], allow_outside_window: bool = False,
+                       now: Optional[datetime] = None) -> list[dict]:
+    if allow_outside_window:
+        return list(channels)
+    current = now or datetime.now()
+    return [ch for ch in channels if channel_available(ch, current)]
 
 
 def reset_channel_state() -> None:
@@ -219,14 +349,18 @@ def call_with_fallback(
     cooldown_sec: float,
     parser: Callable[[dict], Any],
     log: Optional[Callable[[str], None]] = None,
+    allow_outside_window: bool = False,
 ):
-    ready = [
+    enabled = [
         ch
         for ch in channels
         if ch.get("enabled", True) and ch.get("base_url") and ch.get("model_name")
     ]
-    if not ready:
+    if not enabled:
         raise RuntimeError("没有启用的模型渠道，请先在控制台添加并启用至少一个渠道")
+    ready = available_channels(enabled, allow_outside_window=allow_outside_window)
+    if not ready:
+        raise RuntimeError("当前时间段没有处于可用时段的模型渠道；请调整渠道可用时段，或手动确认后继续")
     n = len(ready)
     tried: set[int] = set()
     last_error: Optional[str] = None
@@ -742,7 +876,8 @@ def _to_float(v) -> Optional[float]:
 
 
 def analyze_photo(path: Path, settings: dict, channels: list[dict],
-                  log: Optional[Callable[[str], None]] = None, face_context: str = "") -> dict:
+                  log: Optional[Callable[[str], None]] = None, face_context: str = "",
+                  allow_outside_window: bool = False) -> dict:
     """Full analysis for one photo: scoring VLM + optional side caption VLM + EXIF/city."""
     started = time.perf_counter()
     analysis = settings["analysis"]
@@ -767,6 +902,7 @@ def analyze_photo(path: Path, settings: dict, channels: list[dict],
         cooldown_sec=cooldown,
         parser=lambda data: parse_json_object(extract_content(data)),
         log=log,
+        allow_outside_window=allow_outside_window,
     )
 
     caption = str(raw_result.get("caption", "") or "").strip()
@@ -798,6 +934,7 @@ def analyze_photo(path: Path, settings: dict, channels: list[dict],
                 cooldown_sec=cooldown,
                 parser=lambda data: extract_content(data).strip().strip("“”\"'"),
                 log=log,
+                allow_outside_window=allow_outside_window,
             )
             side_caption = (side_text or "").strip() or None
         except Exception as exc:

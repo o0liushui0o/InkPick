@@ -316,6 +316,80 @@ function renderJobsLive(jobs) {
   return active.map((j) => jobCardHtml(j)).join('');
 }
 
+function taskCardProgressHtml({ title, badge, pct, total, completed, failed, detail, current, extra }) {
+  return `<div class="job-card">
+    <div class="job-head">
+      <div class="job-title">${esc(title)} ${badge || ''}</div>
+    </div>
+    <div class="progress" style="margin-top:8px"><div class="progress-bar" style="width:${Math.max(0, Math.min(100, pct))}%"></div></div>
+    <div class="progress-meta">
+      <span>总量 ${total || 0} · 已完成 ${completed || 0}${failed ? ` · 失败 ${failed}` : ''}${detail ? ` · ${esc(detail)}` : ''}</span>
+      <span>${Math.round(pct)}%</span>
+    </div>
+    ${current ? `<div class="job-current">${esc(current)}</div>` : ''}
+    ${extra ? `<div class="job-current">${esc(extra)}</div>` : ''}
+  </div>`;
+}
+
+function renderFaceTask(face) {
+  const p = (face && face.progress) || {};
+  const state = (face && face.state) || 'disabled';
+  const labels = {
+    disabled: ['未启用', ''], idle: ['空闲', ''], processing: ['运行中', 'blue'],
+    paused: ['已暂停', 'warn'], loading: ['加载模型', 'blue'], error: ['异常', 'err'],
+  };
+  const [stateLabel, cls] = labels[state] || [state, ''];
+  const total = Number(p.total || 0);
+  const completed = Number(p.completed || 0);
+  const pct = total > 0 ? Number(p.percent || 0) : 0;
+  const current = face && face.current_photo ? `当前：${face.current_photo.filename || '#' + face.current_photo.id}` : '';
+  const extra = face && face.guard_reason ? `资源保护：${face.guard_reason}` : '';
+  return taskCardProgressHtml({
+    title: '人脸识别',
+    badge: `<span class="badge ${cls}">${esc(stateLabel)}</span>`,
+    pct, total, completed,
+    failed: Number(p.failed || 0),
+    detail: `待识别 ${p.pending || 0} · 识别中 ${p.processing || 0}`,
+    current, extra,
+  });
+}
+
+function renderFrameTask(frame) {
+  const st = (frame && frame.state) || {};
+  const summary = st.last_summary || (frame && frame.last_summary) || {};
+  let total = Number(st.total || summary.total_days || frame.days || 0);
+  let completed = Number(st.completed !== undefined && st.completed !== null ? st.completed : (summary.completed_days || 0));
+  if (!total && frame.enabled && frame.days) total = Number(frame.days);
+  const failed = Number(st.failed || 0);
+  const pct = total > 0 ? (Number.isFinite(Number(st.percent)) ? Number(st.percent) : Math.round((completed / total) * 100)) : 0;
+  const running = !!(st.running || (frame.state && frame.state.running));
+  const active = st.action || (frame.state && frame.state.action);
+  const label = running ? (active === 'reselect' ? '重新选片' : '自动选片') : (frame.enabled ? '待命' : '未开启');
+  const current = running && st.date ? `当前日期：${st.date}` : '';
+  const extras = [];
+  if (st.last_success_date || frame.last_success_date) extras.push(`上次成功：${st.last_success_date || frame.last_success_date}`);
+  if (st.queued && st.queued.length) extras.push(`排队：${st.queued.length}`);
+  if (st.last_error || frame.last_error) extras.push(`最近错误：${st.last_error || frame.last_error}`);
+  return taskCardProgressHtml({
+    title: '电子相框选片',
+    badge: `<span class="badge ${running ? 'blue' : (frame.enabled ? '' : '')}">${esc(label)}</span>`,
+    pct, total, completed, failed,
+    detail: st.message || '',
+    current,
+    extra: extras.join(' · '),
+  });
+}
+
+function renderAllTasks(jobs, face, frame) {
+  const active = (jobs || []).filter((j) => ['queued', 'running'].includes(j.status));
+  const parts = [];
+  parts.push(renderFaceTask(face));
+  parts.push(renderFrameTask(frame));
+  if (active.length) parts.push(...active.map((j) => jobCardHtml(j)));
+  else parts.push('<div class="empty" style="margin-top:8px">分析任务：当前没有排队或运行中的任务</div>');
+  return parts.join('');
+}
+
 function jobsTableHtml(jobs) {
   if (!jobs || !jobs.length) return '<div class="empty">暂无任务记录</div>';
   return `<div class="table-wrap"><table class="table">
@@ -352,7 +426,23 @@ function clearTimers() {
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
 }
 
+async function aiWindowDecision() {
+  try {
+    const r = await api('/api/ai/availability');
+    if (!r.enabled_count || r.available) return { proceed: true, allow: false };
+    const ok = await confirmDialog('当前时间段不在已启用模型的可用时段内。继续手动开始会使用非可用时段的模型渠道，可能产生较高费用。是否继续？', {
+      title: 'AI 可用时段提醒', okText: '仍然开始', danger: true,
+    });
+    return { proceed: !!ok, allow: !!ok };
+  } catch (e) {
+    return { proceed: true, allow: false };
+  }
+}
+
 async function startJob(kind, albumIds = [], options = {}) {
+  const decision = await aiWindowDecision();
+  if (!decision.proceed) return null;
+  if (decision.allow) options.allow_outside_window = true;
   const r = await api('/api/jobs', { method: 'POST', body: { kind, album_ids: albumIds, options } });
   toast(`任务 #${r.job_id} 已加入队列`);
   return r.job_id;
@@ -487,8 +577,7 @@ async function renderDashboard(silent = false) {
 
 actions['quick-incremental'] = async () => {
   try {
-    await startJob('incremental', [], {});
-    afterJobStarted();
+    if (await startJob('incremental', [], {})) afterJobStarted();
   } catch (e) { toast(e.message, 'err'); }
 };
 
@@ -498,8 +587,7 @@ actions['quick-full'] = async () => {
   });
   if (!ok) return;
   try {
-    await startJob('full', [], {});
-    afterJobStarted();
+    if (await startJob('full', [], {})) afterJobStarted();
   } catch (e) { toast(e.message, 'err'); }
 };
 
@@ -640,7 +728,9 @@ actions['album-analyze'] = async (el) => {
     if (!ok) return;
   }
   try {
-    const d = await api(`/api/albums/${id}/analyze`, { method: 'POST', body: { mode } });
+    const decision = await aiWindowDecision();
+    if (!decision.proceed) return;
+    const d = await api(`/api/albums/${id}/analyze`, { method: 'POST', body: { mode, allow_outside_window: decision.allow } });
     toast(`任务 #${d.job_id} 已加入队列`);
     afterJobStarted();
   } catch (e) { toast(e.message, 'err'); }
@@ -723,13 +813,22 @@ async function renderChannels() {
   }
 }
 
+function availabilityText(list) {
+  return (list || []).map((r) => `${(r.days || []).join(',')} ${r.start}-${r.end}`).join('\n');
+}
+
+function availabilitySummary(list) {
+  return (list || []).map((r) => `${(r.days || []).join(',')} ${r.start}-${r.end}`).join('；');
+}
+
 function channelRowHtml(ch) {
+  const availability = availabilitySummary(ch.availability);
   return `<div class="channel-row">
     <div class="channel-main">
       <div class="row-title"><span class="channel-name">${esc(ch.name)}</span> ${ch.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge">已停用</span>'} <span class="badge">优先级 ${ch.priority}</span> ${ch.provider ? `<span class="muted small">${esc(ch.provider)}</span>` : ''}</div>
       <div class="channel-tags"><span class="badge blue">${esc(ch.model_name)}</span></div>
       <div class="path mono">${esc(ch.base_url)}</div>
-      <div class="channel-meta"><span>Key：${ch.api_key_set ? esc(ch.api_key_hint) : '未设置'}</span><span>超时 ${ch.timeout_sec}s</span><span>温度 ${ch.temperature_main}/${ch.temperature_side}</span></div>
+      <div class="channel-meta"><span>Key：${ch.api_key_set ? esc(ch.api_key_hint) : '未设置'}</span><span>超时 ${ch.timeout_sec}s</span><span>温度 ${ch.temperature_main}/${ch.temperature_side}</span>${availability ? `<span>AI 可用时段：${esc(availability)}</span>` : ''}</div>
     </div>
     <div class="channel-actions">
       <button class="btn small" data-action="channel-toggle" data-id="${ch.id}" data-enabled="${ch.enabled ? 0 : 1}">${ch.enabled ? '停用' : '启用'}</button>
@@ -791,6 +890,7 @@ function openChannelModal(ch) {
   const initialModel = isEdit ? (ch.model_name || '') : (providers[0] ? providers[0].default_model : '');
   const extraHeaders = ch && ch.extra_headers ? JSON.stringify(ch.extra_headers, null, 2) : '';
   const extraBody = ch && ch.extra_body ? JSON.stringify(ch.extra_body, null, 2) : '';
+  const initialAvailability = availabilityText(ch && ch.availability);
   const providerOptions = providers.map((p) => `<option value="${esc(p.key)}" ${p.key === selectedKey ? 'selected' : ''}>${esc(p.provider)}</option>`).join('')
     + `<option value="custom" ${selectedKey === 'custom' ? 'selected' : ''}>自定义（自己填写服务商名称与地址）</option>`;
   const html = `<form id="channel-form" class="form-grid">
@@ -801,6 +901,10 @@ function openChannelModal(ch) {
     <label>API Key<input name="api_key" type="password" placeholder="${isEdit && ch.api_key_set ? '留空保持现有密钥' : '本地模型可留空'}" autocomplete="new-password"></label>
     <label>优先级（越小越优先）<input name="priority" type="number" value="${esc(isEdit ? ch.priority : 100)}"></label>
     <label class="check"><input type="checkbox" name="enabled" ${isEdit && ch.enabled ? 'checked' : ''}> 启用该渠道</label>
+    <label class="wide">AI 可用时段（可选，每行一条；留空=全天可用）
+      <textarea name="availability" rows="2" placeholder="1-5 18:00-09:00&#10;6-7 00:00-24:00">${esc(initialAvailability)}</textarea>
+      <span class="small muted">星期 1~7（1=周一），可写 1-5 或 6,7；时间用 18:00-09:00，结束可写 24:00；跨午夜表示到次日结束。</span>
+    </label>
     ${isEdit && ch.api_key_set ? '<label class="check"><input type="checkbox" name="clear_api_key"> 清除已保存的 API Key</label>' : ''}
     <details class="wide">
       <summary>高级设置（显示名称 / 超时 / 温度 / 额外请求头与请求体 / 备注）</summary>
@@ -873,6 +977,7 @@ function openChannelModal(ch) {
             temperature_side: Number(fv(form, 'temperature_side') || 0.7),
             extra_headers: parseJsonField('extra_headers', '额外请求头'),
             extra_body: parseJsonField('extra_body', '额外请求体参数'),
+            availability: fv(form, 'availability').trim(),
             note: fv(form, 'note').trim(),
           };
           if (isEdit && form.elements['clear_api_key']) body.clear_api_key = fb(form, 'clear_api_key');
@@ -1350,12 +1455,17 @@ async function renderTasks() {
   clearTimers();
   contentEl().innerHTML = '<div class="loading">加载任务…</div>';
   try {
-    const [jd, ad, sd] = await Promise.all([api('/api/jobs'), api('/api/albums'), api('/api/settings')]);
+    const [jd, ad, sd, fd, frm] = await Promise.all([
+      api('/api/jobs'), api('/api/albums'), api('/api/settings'),
+      api('/api/faces/status'), api('/api/inkframe/status'),
+    ]);
     state.albums = ad.albums;
     state.settings = sd.settings;
     const jobs = jd.jobs;
     const settings = sd.settings;
     const albums = ad.albums;
+    const faceTask = fd.face;
+    const frameTask = frm;
     const albumChecks = albums.length
       ? albums.map((a) => `<label class="check"><input type="checkbox" class="job-album" value="${a.id}" ${a.enabled ? 'checked' : ''}> ${esc(a.name)}${a.enabled ? '' : ' <span class="badge">已停用</span>'}</label>`).join('')
       : '<span class="muted small">暂无相册，请先到“相册”页添加。</span>';
@@ -1385,8 +1495,8 @@ async function renderTasks() {
       </div>
 
       <div class="card">
-        <div class="card-head"><h3>任务队列</h3><button class="btn small" data-action="tasks-refresh">刷新</button></div>
-        <div id="jobs-live">${renderJobsLive(jobs)}</div>
+        <div class="card-head"><h3>任务队列（全部类型）</h3><button class="btn small" data-action="tasks-refresh">刷新</button></div>
+        <div id="jobs-live">${renderAllTasks(jobs, faceTask, frameTask)}</div>
       </div>
 
       <div class="card">
@@ -1447,7 +1557,12 @@ async function renderTasks() {
       } catch (err) { toast(err.message, 'err'); }
     });
 
-    if (active) {
+    const faceBusy = faceTask && faceTask.state !== 'disabled' && (
+      faceTask.state === 'processing' || faceTask.state === 'paused' || faceTask.state === 'loading' ||
+      Number(faceTask.progress && faceTask.progress.pending || 0) + Number(faceTask.progress && faceTask.progress.processing || 0) > 0
+    );
+    const frameBusy = !!(frameTask && frameTask.state && frameTask.state.running);
+    if (active || faceBusy || frameBusy) {
       state.pollTimer = setInterval(pollJobs, 2500);
     }
   } catch (e) {
@@ -1458,13 +1573,21 @@ async function renderTasks() {
 async function pollJobs() {
   if (state.page !== 'tasks') return;
   try {
-    const jd = await api('/api/jobs');
+    const [jd, fd, frm] = await Promise.all([
+      api('/api/jobs'), api('/api/faces/status'), api('/api/inkframe/status'),
+    ]);
     const live = document.getElementById('jobs-live');
-    if (live) live.innerHTML = renderJobsLive(jd.jobs);
+    if (live) live.innerHTML = renderAllTasks(jd.jobs, fd.face, frm);
     const hist = document.getElementById('jobs-history');
     if (hist) hist.innerHTML = jobsTableHtml(jd.jobs);
+    const face = fd.face;
+    const faceBusy = face && face.state !== 'disabled' && (
+      face.state === 'processing' || face.state === 'paused' || face.state === 'loading' ||
+      Number(face.progress && face.progress.pending || 0) + Number(face.progress && face.progress.processing || 0) > 0
+    );
+    const frameBusy = !!(frm && frm.state && frm.state.running);
     const active = jd.jobs.some((j) => ['queued', 'running'].includes(j.status));
-    if (!active) clearTimers();
+    if (!active && !faceBusy && !frameBusy) clearTimers();
   } catch (e) { /* ignore polling errors */ }
 }
 
@@ -1492,6 +1615,7 @@ async function renderGallery() {
           <label>相册<select name="album_id"><option value="">全部相册</option>${albums.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
           <label>状态<select name="status"><option value="">全部状态</option><option value="analyzed">已分析</option><option value="pending">待分析</option><option value="failed">失败</option></select></label>
           <label>人脸<select name="face_status"><option value="">不限</option><option value="pending">待识别</option><option value="processing">识别中</option><option value="done">已识别</option><option value="failed">识别失败</option></select></label>
+          <label>相框展示<select name="displayed"><option value="">不限</option><option value="no">未展示</option><option value="yes">已展示</option></select></label>
           <label>回忆分 ≥<input type="number" name="min_memory" min="0" max="100" step="0.1" placeholder="0"></label>
           <label>美观分 ≥<input type="number" name="min_beauty" min="0" max="100" step="0.1" placeholder="0"></label>
           <label>一句话文案<select name="has_side"><option value="">不限</option><option value="yes">已有</option><option value="no">没有</option></select></label>
@@ -1540,7 +1664,7 @@ function galleryParams(page) {
   const form = document.getElementById('gallery-filter');
   const params = new URLSearchParams();
   if (!form) return params;
-  for (const name of ['album_id', 'status', 'face_status', 'min_memory', 'min_beauty', 'has_side', 'has_gps', 'type', 'date_from', 'date_to', 'analyzed_from', 'analyzed_to', 'sort', 'search']) {
+  for (const name of ['album_id', 'status', 'face_status', 'displayed', 'min_memory', 'min_beauty', 'has_side', 'has_gps', 'type', 'date_from', 'date_to', 'analyzed_from', 'analyzed_to', 'sort', 'search']) {
     const v = fv(form, name);
     if (v) params.set(name, v);
   }
@@ -1584,6 +1708,7 @@ function photoCardHtml(it) {
   const faceHtml = it.face_count
     ? `<span class="badge blue">人脸 ${it.face_count}</span>`
     : (it.face_status === 'failed' ? '<span class="badge err">人脸失败</span>' : '');
+  const displayedHtml = it.frame_displayed ? '<span class="badge ok">相框已展示</span>' : '';
   return `<div class="photo-card" data-action="photo-open" data-id="${it.id}">
     <div class="photo-thumb">
       <img loading="lazy" src="/api/photos/${it.id}/thumbnail?w=480" alt="${esc(it.filename)}" onerror="this.style.display='none'">
@@ -1593,7 +1718,7 @@ function photoCardHtml(it) {
     <div class="photo-body">
       <div class="photo-side ${it.side_caption ? '' : 'empty-side'}">${esc(it.side_caption || '暂无一句话文案')}</div>
       <div class="photo-caption">${esc(truncate(it.caption || '', 80) || '暂无描述')}</div>
-      <div class="photo-meta muted small">${esc(it.album_name)} · ${esc(it.filename)}${it.exif_city ? ' · ' + esc(it.exif_city) : ''} ${faceHtml}</div>
+      <div class="photo-meta muted small">${esc(it.album_name)} · ${esc(it.filename)}${it.exif_city ? ' · ' + esc(it.exif_city) : ''} ${faceHtml} ${displayedHtml}</div>
     </div>
   </div>`;
 }
@@ -1636,7 +1761,7 @@ async function openPhotoModal(id) {
   const html = `<div class="detail-layout">
     <div class="detail-image"><img src="/api/photos/${p.id}/image" alt="${esc(p.filename)}"></div>
     <div class="detail-form">
-      <div class="row-title">${photoStatusBadge(p.status)} <span class="muted small">#${p.id} · ${esc(p.album_name)}</span></div>
+      <div class="row-title">${photoStatusBadge(p.status)} ${p.frame_displayed ? '<span class="badge ok">相框已展示</span>' : '<span class="badge">相框未展示</span>'} <span class="muted small">#${p.id} · ${esc(p.album_name)}</span></div>
       <div class="path mono">${esc(p.path)}</div>
       <div class="field-row">
         <label>回忆分 memory_score<input type="number" name="memory_score" step="0.1" min="0" max="100" value="${p.memory_score ?? ''}"></label>
@@ -1716,7 +1841,9 @@ async function openPhotoModal(id) {
         });
         if (!ok) return;
         try {
-          const r = await api(`/api/photos/${id}/analyze`, { method: 'POST' });
+          const decision = await aiWindowDecision();
+          if (!decision.proceed) return;
+          const r = await api(`/api/photos/${id}/analyze`, { method: 'POST', body: { allow_outside_window: decision.allow } });
           toast(`任务 #${r.job_id} 已加入队列`);
           closeModal();
         } catch (e) { toast(e.message, 'err'); }
@@ -2278,10 +2405,9 @@ async function renderFrame() {
             <button class="btn small primary" type="button" id="frame-save">保存</button>
           </div>
         </div>
-        <p class="hint" style="margin-top:0">每天 0 点（Asia/Shanghai）清理今天之前的日期文件并补齐未来 ${esc(String(st.days || 30))} 天；每个日期生成一个 <code>YYYY-MM-DD.bin</code>。选片规则沿用 InkTime“历史上的今天”，先选 5 张再随机 1 张；裁剪后由 AI 复查，必要时按 AI 要求重裁一次。成品为 Waveshare E6 4bpp（192,000 字节，黑白黄红蓝绿）。<code>今日留白.bin</code> 永不删除。</p>
+        <p class="hint" style="margin-top:0">每天 0 点（Asia/Shanghai）清理今天之前的日期文件并补齐未来 ${esc(String(st.days || 30))} 天；每个日期生成一个 <code>YYYY-MM-DD.bin</code>。选片规则沿用 InkTime“历史上的今天”，先选 5 张再随机 1 张；裁剪后由 AI 复查，必要时按 AI 要求重裁一次。成品为 Waveshare E6 4bpp（192,000 字节，黑白黄红蓝绿）。</p>
         ${st.webdav_configured ? '' : '<div class="alert err">尚未配置坚果云 WebDAV；请先填写地址、账号和应用密码，再开启自动选片。</div>'}
         ${st.webdav_configured && st.remote_error ? `<div class="alert err">WebDAV 检查失败：${esc(st.remote_error)}</div>` : ''}
-        ${st.remote_error ? '' : `<div class="small muted">${st.blank_present ? '云端已存在 今日留白.bin' : '云端未找到 今日留白.bin（不会自动删除；请确认已上传）'}</div>`}
         <form id="form-frame" class="settings-grid" style="margin-top:14px">
           <label class="check span-3"><input type="checkbox" name="enabled" ${f.enabled ? 'checked' : ''}> 开启每日自动选片（每天 0 点清理过期并补齐未来日期）</label>
           <label>回忆分阈值（只选大于该值；InkTime 默认 70）<input type="number" name="memory_threshold" min="0" max="100" step="0.1" value="${esc(f.memory_threshold)}"></label>
@@ -2321,8 +2447,10 @@ async function renderFrame() {
     };
     const saveAndRun = async (path, body, message) => {
       try {
+        const decision = await aiWindowDecision();
+        if (!decision.proceed) return;
         await saveForm();
-        await api(path, { method: 'POST', body: body || {} });
+        await api(path, { method: 'POST', body: { ...(body || {}), allow_outside_window: decision.allow } });
         toast(message);
         await renderFrame();
         ensureFramePolling();

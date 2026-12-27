@@ -970,10 +970,25 @@ def _person_context(photo_id: int) -> str:
                 (photo_id,),
             )
             rows = cur.fetchall()
+            person_ids = [int(r[0]) for r in rows]
+            relation_rows = []
+            if person_ids:
+                cur.execute(
+                    "SELECT r.id, r.person_id, r.related_person_id, r.relation, r.note, "
+                    "pa.name AS person_name, pb.name AS related_name "
+                    "FROM person_relations r "
+                    "JOIN persons pa ON pa.id = r.person_id "
+                    "JOIN persons pb ON pb.id = r.related_person_id "
+                    "WHERE r.person_id = ANY(%s) OR r.related_person_id = ANY(%s) "
+                    "ORDER BY r.id",
+                    (person_ids, person_ids),
+                )
+                relation_rows = cur.fetchall()
     except Exception:
         logger.exception("failed to build face context for photo %s", photo_id)
         return ""
     lines: list[str] = []
+    visible = {int(r[0]) for r in rows}
     for _pid, name, tags in rows:
         name = (name or "").strip()
         tags = _normalize_tags(tags)
@@ -983,6 +998,27 @@ def _person_context(photo_id: int) -> str:
         if tags:
             label += "（标签：" + "、".join(tags) + "）"
         lines.append(f"- {label}")
+    relation_lines: list[str] = []
+    seen_relations: set[int] = set()
+    for rid, person_id, related_id, relation, note, person_name, related_name in relation_rows:
+        if int(rid) in seen_relations:
+            continue
+        seen_relations.add(int(rid))
+        relation = str(relation or "").strip()
+        if not relation:
+            continue
+        subject = (person_name or "").strip() or "未命名人物"
+        other = (related_name or "").strip() or "未命名人物"
+        if int(related_id) not in visible:
+            other += "（本照片未出现）"
+        line = f"- {subject} 是 {other} 的 {relation}"
+        note = str(note or "").strip()
+        if note:
+            line += f"（备注：{note}）"
+        relation_lines.append(line)
+    if relation_lines:
+        lines.append("【已识别人物关系（来自本地人物关系设置，仅供参考；若与画面不符，请以画面为准）】")
+        lines.extend(relation_lines)
     if not lines:
         return ""
     return (
@@ -1832,6 +1868,20 @@ class FaceManager:
             last_error = self._last_error
             positive = len(self._priority)
             sample = dict(self._guard.last_sample) if self._guard.last_sample else None
+        counts = face_status_counts()
+        total = int(counts.get("photos") or 0)
+        succeeded = int(counts.get("face_done") or 0)
+        failed = int(counts.get("face_failed") or 0)
+        completed = succeeded + failed
+        progress = {
+            "total": total,
+            "completed": completed,
+            "succeeded": succeeded,
+            "failed": failed,
+            "pending": int(counts.get("face_pending") or 0),
+            "processing": int(counts.get("face_processing") or 0),
+            "percent": round((completed / total) * 100, 1) if total else 0.0,
+        }
         return {
             "state": state,
             "running": self._running,
@@ -1842,7 +1892,8 @@ class FaceManager:
             "last_error": last_error,
             "priority_count": positive,
             "resource": sample,
-            "counts": face_status_counts(),
+            "counts": counts,
+            "progress": progress,
         }
 
 

@@ -35,7 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 BASE = "http://localhost:8765"
@@ -420,6 +420,12 @@ def main() -> None:
         raise AssertionError(f"face recognition did not finish: {last_state}")
 
     face = wait_face_done(photo_count)
+    fp = face.get("progress") or {}
+    ok(
+        fp.get("total") == photo_count and fp.get("completed") == fp.get("succeeded", 0) + fp.get("failed", 0)
+        and 0 <= float(fp.get("percent") or 0) <= 100,
+        "face task exposes total/completed/progress",
+    )
     ok(face["counts"].get("face_failed", 0) == 0, "face recognition has no failures")
     ok(face["counts"].get("faces") == 8, "5 test photos produce 8 faces")
     ok(face["counts"].get("unassigned_faces") == 8, "faces initially unassigned")
@@ -508,6 +514,7 @@ def main() -> None:
     _, ph = api(f"/api/photos/{test_photo_id}")
     ok(ph["photo"].get("face_status") == "done", "face status done before scoring")
     ok("已收到人脸上下文" in (ph["photo"].get("reason") or ""), "scoring received recognized face names/tags")
+    ok("已收到人物关系" in (ph["photo"].get("reason") or ""), "scoring received person relationships")
     # 恢复人脸设置，避免影响后续数据库断连测试
     api("/api/settings/face", "PUT", {
         "enabled": False, "require_before_analysis": False,
@@ -545,6 +552,47 @@ def main() -> None:
         code == 200 and d["settings"].get("model_pack") == "buffalo_l",
         "restore model pack after manual download test",
     )
+
+    # 15b2. model channel availability windows: validation, availability API,
+    # automatic refusal, and explicit manual override.
+    _, chs = api("/api/channels")
+    avail_ch = next((c for c in chs.get("channels", []) if c.get("name") == "Mock VLM" and c.get("enabled")), None)
+    ok(avail_ch is not None, "find enabled mock channel for availability test")
+    avail_id = avail_ch["id"]
+    code, d = api(f"/api/channels/{avail_id}", "PUT", {"availability": "1-5 25:00-09:00"})
+    ok(code == 400, "invalid model availability window rejected")
+    code, d = api(f"/api/channels/{avail_id}", "PUT", {
+        "availability": "1-5 18:00-09:00\n6-7 00:00-24:00",
+    })
+    ok(
+        code == 200 and len(d["channel"].get("availability") or []) == 2,
+        "multiple model availability rules stored",
+    )
+    current_day = date.today().isoweekday()
+    other_day = (current_day % 7) + 1
+    code, d = api(f"/api/channels/{avail_id}", "PUT", {
+        "availability": f"{other_day} 00:00-24:00",
+    })
+    ok(code == 200, "set a currently unavailable window for the mock channel")
+    code, av = api("/api/ai/availability")
+    ok(
+        code == 200 and av.get("enabled_count") == 1 and av.get("available_count") == 0
+        and av.get("available") is False,
+        "availability API reports no currently usable channel",
+    )
+    code, d = api(f"/api/photos/{fam1['id']}/analyze", "POST", {})
+    job, logs = wait_job(int(d["job_id"]))
+    ok(job.get("status") == "failed" and "可用时段" in (job.get("error") or ""), "automatic analysis refuses outside window")
+    code, d = api(f"/api/photos/{fam1['id']}/analyze", "POST", {"allow_outside_window": True})
+    job, logs = wait_job(int(d["job_id"]))
+    log_text = "\n".join(l["message"] for l in logs)
+    ok(job.get("status") == "completed" and job.get("succeeded") == 1, "manual override runs outside window")
+    ok("已确认在非可用时段" in log_text, "manual override is recorded in the job log")
+    ok(all(logs[i]["id"] >= logs[i + 1]["id"] for i in range(len(logs) - 1)), "job logs are newest first")
+    code, d = api(f"/api/channels/{avail_id}", "PUT", {"availability": ""})
+    ok(code == 200 and not (d["channel"].get("availability") or []), "clear model availability rules")
+    code, av = api("/api/ai/availability")
+    ok(code == 200 and av.get("available") is True, "availability restored after clearing rules")
 
     # 15c. picture frame: WebDAV, daily fill, reselect and scheduler
     docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER
@@ -616,6 +664,11 @@ def main() -> None:
     else:
         raise AssertionError("frame future-30-days fill did not finish in 300s")
     ok(frame_status is not None and len(frame_status.get("dates") or []) == 30, "frame status exposes 30 future dates")
+    frame_progress = (frame_status.get("state") or {})
+    ok(
+        frame_progress.get("total") == 30 and frame_progress.get("completed") == 30,
+        "frame task exposes total/completed progress",
+    )
     dates = frame_status.get("dates") or []
     ok(
         all(row.get("local") for row in dates)
@@ -627,13 +680,17 @@ def main() -> None:
         today_row.get("local", {}).get("photo_filename") == "family1.jpg",
         "InkTime month-day selection uses the matching high-memory photo",
     )
-    ok(frame_status.get("blank_present") is True, "今日留白.bin preserved in the WebDAV directory")
+    code, ph = api(f"/api/photos/{today_row.get('local', {}).get('photo_id')}")
+    ok(
+        code == 200 and ph.get("photo", {}).get("frame_displayed") is True,
+        "automatically selected frame photo is marked displayed",
+    )
     code, png = api(f"/api/inkframe/preview/{today_s}.png")
     ok(code == 200 and isinstance(png, bytes) and png.startswith(b"\x89PNG\r\n\x1a\n"), "frame preview PNG is available")
     code, bin_data = api(f"/api/inkframe/bin/{today_s}.bin")
     ok(code == 200 and isinstance(bin_data, bytes) and len(bin_data) == 192000, "frame .bin is 192000 bytes")
-    code, blank = webdav_get("今日留白.bin")
-    ok(code == 200 and len(blank) == 192000, "remote 今日留白.bin exists")
+    code, _ = webdav_get("今日留白.bin")
+    ok(code == 404, "daily run does not create or require a blank screen file")
     code, _ = webdav_get("2000-01-01.bin")
     ok(code == 404, "daily cleanup deleted expired date file")
     code, remote_bin = webdav_get(f"{today_s}.bin")
@@ -644,6 +701,24 @@ def main() -> None:
         nibbles.add(b & 0x0F)
     ok(nibbles <= {0, 1, 2, 3, 5, 6}, "4bpp .bin uses only E6 palette nibbles")
     before_pick = dict(today_row.get("local") or {})
+    # Reset exactly one non-current photo to un-displayed.  The manual reselect
+    # must consume that un-displayed photo and keep it un-displayed afterward.
+    all_photos = get_photos("page_size=100").get("items") or []
+    reset_photo = next(
+        (p for p in all_photos
+         if p.get("id") != before_pick.get("photo_id") and p.get("frame_displayed") is True),
+        None,
+    )
+    ok(reset_photo is not None, "find a displayed photo other than today's pick")
+    reset_id = int(reset_photo["id"])
+    psql_sql = (
+        f"UPDATE photos SET frame_displayed=FALSE, frame_displayed_at=NULL WHERE id={reset_id};"
+    )
+    cp = subprocess.run(
+        f'{docker_cmd} exec {DB_CONTAINER} psql -U inkpick -d inkpick -v ON_ERROR_STOP=1 -c "{psql_sql}"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0, "reset one photo to un-displayed for reselect test")
     code, d = api("/api/inkframe/reselect", "POST", {"date": today_s})
     ok(code == 202, "frame reselect for one date queued")
     changed = False
@@ -661,6 +736,12 @@ def main() -> None:
     ok(changed, "reselect generates a fresh local result for that date")
     new_pick = (last_st.get("dates") or [{}])[0].get("local") or {}
     ok(new_pick.get("photo_id") != before_pick.get("photo_id"), "reselect replaces the old photo with a different one")
+    ok(new_pick.get("photo_id") == reset_id, "manual reselect prefers the un-displayed photo")
+    code, ph2 = api(f"/api/photos/{reset_id}")
+    ok(
+        code == 200 and ph2.get("photo", {}).get("frame_displayed") is False,
+        "manual reselect keeps the replacement photo un-displayed",
+    )
     code, remote_bin2 = webdav_get(f"{today_s}.bin")
     ok(code == 200 and len(remote_bin2) == 192000 and remote_bin2 != remote_bin, "reselect overwrites the Nutstore date file")
 
@@ -729,11 +810,20 @@ def main() -> None:
         and not any(("Traceback" in line or " INFO [" in line) for line in simple_lines),
         "simple logs hide raw tracebacks and logger metadata",
     )
+    ok(
+        len(simple_lines) < 2 or simple_lines[0][:19] >= simple_lines[-1][:19],
+        "application logs return newest entries first",
+    )
     code, d = api("/api/logs?lines=100&mode=debug")
+    debug_lines = d.get("lines") or []
     ok(
         code == 200 and d.get("mode") == "debug"
-        and any("INFO [" in line or "ERROR [" in line or "WARNING [" in line for line in (d.get("lines") or [])),
+        and any("INFO [" in line or "ERROR [" in line or "WARNING [" in line for line in debug_lines),
         "debug logs return raw lines",
+    )
+    ok(
+        len(debug_lines) < 2 or debug_lines[0][:19] >= debug_lines[-1][:19],
+        "debug logs return newest entries first",
     )
 
     # 18. legacy schema migration: remove what 1.2 added while keeping old photos table

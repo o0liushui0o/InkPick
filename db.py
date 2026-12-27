@@ -33,12 +33,14 @@ CREATE TABLE IF NOT EXISTS channels (
     temperature_side DOUBLE PRECISION NOT NULL DEFAULT 0.7,
     extra_headers JSONB,
     extra_body JSONB,
+    availability JSONB NOT NULL DEFAULT '[]'::jsonb,
     note TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 ALTER TABLE channels ADD COLUMN IF NOT EXISTS extra_body JSONB;
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS availability JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE TABLE IF NOT EXISTS albums (
     id SERIAL PRIMARY KEY,
@@ -114,7 +116,10 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_attempts INTEGER NOT NULL DEFAU
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_error TEXT;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_recognized_at TIMESTAMPTZ;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS frame_displayed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS frame_displayed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
+CREATE INDEX IF NOT EXISTS idx_photos_frame_displayed ON photos(frame_displayed);
 
 CREATE TABLE IF NOT EXISTS persons (
     id BIGSERIAL PRIMARY KEY,
@@ -342,7 +347,8 @@ def list_frame_candidates() -> list[dict]:
             """
             SELECT id, album_id, path, filename, memory_score, beauty_score,
                    caption, side_caption, type, exif_date, exif_city,
-                   exif_gps_lat, exif_gps_lon, exif_datetime, width, height
+                   exif_gps_lat, exif_gps_lon, exif_datetime, width, height,
+                   frame_displayed, frame_displayed_at
             FROM photos
             WHERE status = 'analyzed' AND memory_score IS NOT NULL
               AND exif_date IS NOT NULL AND exif_date <> ''
@@ -352,6 +358,16 @@ def list_frame_candidates() -> list[dict]:
             """
         )
         return [dict(r) for r in cur.fetchall()]
+
+
+def mark_frame_displayed(photo_id: int) -> None:
+    ensure_schema()
+    with conn() as c:
+        cur = c.cursor()
+        cur.execute(
+            "UPDATE photos SET frame_displayed = TRUE, frame_displayed_at = now(), updated_at = now() WHERE id = %s",
+            (int(photo_id),),
+        )
 
 
 def list_frame_outputs(start_date, end_date) -> list[dict]:

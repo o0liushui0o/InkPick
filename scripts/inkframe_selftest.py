@@ -17,6 +17,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import analyzer
 import inkframe
 
 
@@ -72,10 +73,26 @@ def main() -> None:
         set(inkframe.E6_NIBBLES) == {0, 1, 2, 3, 5, 6} and inkframe.BIN_BYTES == 192000,
         "Waveshare E6 4bpp geometry and nibble values",
     )
-    blank = inkframe.blank_e6_bin()
-    check(len(blank) == 192000 and set(blank) == {0x11}, "blank .bin is 192000 bytes of white")
-    decoded_blank = inkframe.decode_e6_bin(blank)
-    check(decoded_blank.size == (480, 800) and decoded_blank.getpixel((0, 0)) == (255, 255, 255), "blank .bin decodes to white")
+
+    rules = analyzer.parse_availability_rules("1-5 18:00-09:00\n6-7 00:00-24:00")
+    check(len(rules) == 2 and rules[0]["days"] == [1, 2, 3, 4, 5], "multiple availability rules parse")
+    check(
+        analyzer.channel_available({"availability": rules}, dt.datetime(2026, 12, 28, 19, 0))
+        and analyzer.channel_available({"availability": rules}, dt.datetime(2026, 12, 29, 8, 30)),
+        "weekday evening and cross-midnight windows are available",
+    )
+    check(
+        not analyzer.channel_available({"availability": rules}, dt.datetime(2026, 12, 29, 10, 0)),
+        "availability window is enforced outside its range",
+    )
+    check(
+        analyzer.channel_available({"availability": rules}, dt.datetime(2026, 12, 27, 3, 0)),
+        "weekend all-day rule is available",
+    )
+    white = bytes([0x11]) * inkframe.BIN_BYTES
+    check(len(white) == 192000 and set(white) == {0x11}, "all-white 4bpp bytes are 192000 packed pixels")
+    decoded_white = inkframe.decode_e6_bin(white)
+    check(decoded_white.size == (480, 800) and decoded_white.getpixel((0, 0)) == (255, 255, 255), "all-white .bin decodes to white")
 
     box = inkframe._fit_box_to_ratio((0.1, 0.1, 0.3, 0.9), 480 / 700)
     check(abs(box[2] / box[3] - 480 / 700) < 1e-6, "crop box is fitted to 480:700")
@@ -135,7 +152,7 @@ def main() -> None:
     original_check = inkframe._ai_crop_check
     checks = []
 
-    def recrop_check(original, cropped, settings):
+    def recrop_check(original, cropped, settings, allow_outside_window=False):
         checks.append(len(checks))
         if len(checks) == 1:
             return {"ok": False, "reason": "主体偏右", "crop": (0.25, 0.1, 0.45, 0.7), "model": "fake"}
@@ -149,7 +166,7 @@ def main() -> None:
         check(len(result["ai_json"]) == 2 and len(checks) == 2, "recrop is verified by a second AI check")
         check(result["ai_json"][0]["ok"] is False and result["ai_json"][1]["ok"] is True, "both AI verdicts are stored")
 
-        def reject_check(original, cropped, settings):
+        def reject_check(original, cropped, settings, allow_outside_window=False):
             return {"ok": False, "reason": "主要人物仍被切断", "crop": (0.2, 0.1, 0.5, 0.7), "model": "fake"}
 
         inkframe._ai_crop_check = reject_check

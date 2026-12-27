@@ -34,7 +34,6 @@ PHOTO_HEIGHT = 700
 TEXT_HEIGHT = 100
 BIN_BYTES = CANVAS_WIDTH * CANVAS_HEIGHT // 2  # 192000
 E6_NIBBLES = (0, 1, 2, 3, 5, 6)
-BLANK_FILENAME = "今日留白.bin"
 BIN_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.bin$")
 MAX_ATTEMPTS = 30
 PALETTE_PATH = config.BASE_DIR / "data" / "spectra_7_3_6color_v2.json"
@@ -116,6 +115,7 @@ def _photo_items() -> list[dict]:
         item = dict(row)
         item["id"] = int(item["id"])
         item["memory"] = memory
+        item["displayed"] = bool(row.get("frame_displayed"))
         item["date"] = d.isoformat()
         item["md"] = f"{d.month:02d}-{d.day:02d}"
         items.append(item)
@@ -414,10 +414,14 @@ def _enabled_channels() -> list[dict]:
     ]
 
 
-def _ai_crop_check(original: Image.Image, crop: Image.Image, settings: dict) -> dict:
+def _ai_crop_check(original: Image.Image, crop: Image.Image, settings: dict,
+                   allow_outside_window: bool = False) -> dict:
     channels = _enabled_channels()
     if not channels:
         raise FrameError("没有启用的视觉模型渠道，无法进行裁剪 AI 校验")
+    channels = analyzer.available_channels(channels, allow_outside_window=allow_outside_window)
+    if not channels:
+        raise FrameError("当前时间段没有处于可用时段的视觉模型渠道，无法进行裁剪 AI 校验")
     analysis = settings.get("analysis") or {}
     review = _review_composite(original, crop)
     b64 = _image_b64(review, 88)
@@ -441,6 +445,7 @@ def _ai_crop_check(original: Image.Image, crop: Image.Image, settings: dict) -> 
             cooldown_sec=float(analysis.get("failover_cooldown_sec") or 0),
             parser=parse,
             log=lambda msg: logger.info("电子相框 AI 裁剪校验：%s", msg),
+            allow_outside_window=allow_outside_window,
         )
     except Exception as exc:
         raise FrameError(f"AI 裁剪校验请求失败：{exc}") from exc
@@ -600,11 +605,6 @@ def _render_final(item: dict, cropped: Image.Image, settings: dict) -> tuple[byt
     return bin_data, buf.getvalue(), preview
 
 
-def blank_e6_bin() -> bytes:
-    """All-white 4bpp panel image (white nibble = 1)."""
-    return bytes([0x11]) * BIN_BYTES
-
-
 def decode_e6_bin(data: bytes) -> Image.Image:
     if len(data) != BIN_BYTES:
         raise FrameError(f"BIN 文件大小错误：{len(data)} 字节，期望 {BIN_BYTES}")
@@ -646,16 +646,35 @@ def _candidate_brief(item: dict) -> dict:
     }
 
 
-def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set[int]] = None) -> dict:
+def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set[int]] = None,
+                      allow_outside_window: bool = False) -> dict:
     """Select, AI-validate/crop, dither and render one date.  Nothing is uploaded."""
     frame_settings = settings.get("photo_frame") or {}
     items = _photo_items()
     if not items:
         raise FrameError("没有可用的已分析照片（需要分析完成且带拍摄日期）")
     count = max(1, int(frame_settings.get("candidate_count") or 5))
-    attempts, selection = build_candidate_list(
-        target, items, float(frame_settings.get("memory_threshold") or 70.0), count, exclude_ids
-    )
+    threshold = float(frame_settings.get("memory_threshold") or 70.0)
+    unused = [p for p in items if not p.get("displayed")]
+    displayed = [p for p in items if p.get("displayed")]
+    attempts, selection = build_candidate_list(target, unused, threshold, count, exclude_ids)
+    if not attempts and unused:
+        # The un-displayed pool had no date-compatible selection; let the all-photo
+        # path below run as the final fallback.
+        attempts, selection = build_candidate_list(target, displayed, threshold, count, exclude_ids)
+        selection["displayed_fallback"] = True
+    if not attempts:
+        attempts, selection = build_candidate_list(target, items, threshold, count, exclude_ids)
+        selection["displayed_fallback"] = True
+    else:
+        # Only reach already-displayed photos after the un-displayed attempts fail.
+        if unused:
+            extra, _ = build_candidate_list(target, displayed, threshold, count, exclude_ids)
+            if extra:
+                seen = {p.get("id") for p in attempts}
+                attempts.extend([p for p in extra if p.get("id") not in seen])
+                seen |= {p.get("id") for p in attempts}
+        selection.setdefault("displayed_fallback", False)
     if not attempts:
         raise FrameError("没有符合条件的照片可供选片")
     rejected = []
@@ -673,7 +692,7 @@ def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set
             box = _center_crop_box(original)
             cropped = _crop_photo(original, box)
             checks = []
-            check1 = _ai_crop_check(original, cropped, settings)
+            check1 = _ai_crop_check(original, cropped, settings, allow_outside_window)
             checks.append(check1)
             method = "center"
             if not check1.get("ok"):
@@ -683,7 +702,7 @@ def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set
                     continue
                 box = _fit_box_to_ratio(ai_crop, CANVAS_WIDTH / PHOTO_HEIGHT)
                 cropped = _crop_photo(original, box)
-                check2 = _ai_crop_check(original, cropped, settings)
+                check2 = _ai_crop_check(original, cropped, settings, allow_outside_window)
                 checks.append(check2)
                 method = "ai"
                 if not check2.get("ok"):
@@ -701,6 +720,7 @@ def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set
                     "chosen_id": item.get("id"),
                     "chosen_filename": item.get("filename"),
                     "chosen_memory_score": item.get("memory"),
+                    "chosen_displayed_before": bool(item.get("displayed")),
                     "attempted_count": idx + 1,
                     "rejected": rejected,
                 },
@@ -806,6 +826,10 @@ class FrameManager:
             "started_at": None,
             "finished_at": None,
             "last_summary": None,
+            "total": 0,
+            "completed": 0,
+            "failed": 0,
+            "percent": 0.0,
         }
         self._remote_cache: Optional[dict[str, dict]] = None
         self._remote_error: Optional[str] = None
@@ -823,14 +847,20 @@ class FrameManager:
     def stop(self) -> None:
         self._stop.set()
 
-    def enqueue_daily(self, manual: bool = True) -> bool:
-        return self._submit("daily", {"action": "daily", "manual": manual})
+    def enqueue_daily(self, manual: bool = True, allow_outside_window: bool = False) -> bool:
+        return self._submit("daily", {
+            "action": "daily", "manual": manual, "allow_outside_window": allow_outside_window,
+        })
 
-    def enqueue_reselect(self, day: str, manual: bool = True) -> bool:
+    def enqueue_reselect(self, day: str, manual: bool = True,
+                          allow_outside_window: bool = False) -> bool:
         d = _parse_date(day)
         if not d:
             raise ValueError("日期格式应为 YYYY-MM-DD")
-        return self._submit(f"reselect:{d.isoformat()}", {"action": "reselect", "date": d.isoformat(), "manual": manual})
+        return self._submit(f"reselect:{d.isoformat()}", {
+            "action": "reselect", "date": d.isoformat(), "manual": manual,
+            "allow_outside_window": allow_outside_window,
+        })
 
     def _submit(self, key: str, item: dict) -> bool:
         with self._lock:
@@ -881,10 +911,11 @@ class FrameManager:
                     logger.exception("电子相框调度检查失败")
                 continue
             try:
+                allow_outside = bool(item.get("allow_outside_window"))
                 if item.get("action") == "daily":
-                    self._run_daily(bool(item.get("manual")))
+                    self._run_daily(bool(item.get("manual")), allow_outside)
                 elif item.get("action") == "reselect":
-                    self._run_reselect(str(item.get("date") or ""))
+                    self._run_reselect(str(item.get("date") or ""), allow_outside)
             except Exception:
                 logger.exception("电子相框后台任务失败")
             finally:
@@ -893,16 +924,18 @@ class FrameManager:
                 elif item.get("action") == "reselect":
                     self._finish(f"reselect:{item.get('date')}")
 
-    def _run_daily(self, manual: bool) -> None:
+    def _run_daily(self, manual: bool, allow_outside_window: bool = False) -> None:
         settings = db.get_settings()
         frame_settings = settings.get("photo_frame") or {}
         now = datetime.now()
         today = date.today()
         today_s = today.isoformat()
+        days = max(1, int(frame_settings.get("days_ahead") or 30))
         db.set_frame_state("last_attempt_at", now.isoformat())
         self._set_state(
             running=True, action="daily", date=None, message="正在清理过期文件并检查未来 30 天…",
             error=None, started_at=now.isoformat(), finished_at=None,
+            total=days, completed=0, failed=0, percent=0.0,
         )
         try:
             client = _webdav_client(frame_settings)
@@ -915,31 +948,44 @@ class FrameManager:
                     client.delete_file(name)
                     removed.append(name)
             files = client.list_files()
-            if BLANK_FILENAME not in files:
-                # Never overwrite a user-supplied blank screen; only create one
-                # on a fresh directory so the ESP32 always has the fallback file.
-                client.put_file(BLANK_FILENAME, blank_e6_bin())
-                logger.info("电子相框：数据目录缺少 %s，已创建全白 4bpp 留白文件", BLANK_FILENAME)
-                files = client.list_files()
             remote_dates = {}
             for name, meta in files.items():
                 d = _is_expected_date_bin(name)
                 if d:
                     remote_dates[d] = meta
-            days = max(1, int(frame_settings.get("days_ahead") or 30))
             expected = _window_dates(days, today)
             missing = [d for d in expected if d not in remote_dates or int(remote_dates[d].get("size") or 0) != BIN_BYTES]
+            completed_days = max(0, days - len(missing))
             summary = {
                 "date": today_s,
                 "removed": removed,
                 "missing_before": [d.isoformat() for d in missing],
                 "generated": [],
-                "blank_present": BLANK_FILENAME in files,
+                "total_days": days,
+                "completed_days": completed_days,
             }
+            self._set_state(
+                total=days, completed=completed_days, failed=0,
+                percent=round((completed_days / days) * 100, 1) if days else 0.0,
+            )
             for prompt_date in missing:
-                self._set_state(date=prompt_date.isoformat(), message=f"正在选片 {prompt_date.isoformat()}…")
-                rec = self._generate_and_upload(prompt_date, settings, client)
+                self._set_state(
+                    date=prompt_date.isoformat(),
+                    message=f"正在选片 {prompt_date.isoformat()}…",
+                    progress_note=f"{completed_days}/{days}",
+                )
+                rec = self._generate_and_upload(
+                    prompt_date, settings, client, mark_displayed=True,
+                    allow_outside_window=allow_outside_window,
+                )
                 summary["generated"].append(prompt_date.isoformat())
+                completed_days += 1
+                summary["completed_days"] = completed_days
+                self._set_state(
+                    completed=completed_days,
+                    percent=round((completed_days / days) * 100, 1) if days else 0.0,
+                    progress_note=f"{completed_days}/{days}",
+                )
                 logger.info("电子相框：已生成并上传 %s（%s）", prompt_date.isoformat(), rec.get("photo_filename") or "?")
             db.set_frame_state("last_success_date", today_s)
             db.set_frame_state("last_attempt_at", datetime.now().isoformat())
@@ -948,6 +994,8 @@ class FrameManager:
             self._set_state(
                 running=False, action=None, date=None, message=f"未来 {days} 天已检查完成",
                 error=None, finished_at=datetime.now().isoformat(), last_summary=summary,
+                completed_days=completed_days,
+                percent=round((completed_days / days) * 100, 1) if days else 0.0,
             )
             self._invalidate_remote()
             logger.info(
@@ -960,11 +1008,12 @@ class FrameManager:
             self._set_state(
                 running=False, action=None, date=None, message="每日检查失败",
                 error=str(exc), finished_at=datetime.now().isoformat(),
+                failed=1,
             )
             logger.error("电子相框：每日检查失败：%s", exc)
             raise
 
-    def _run_reselect(self, day: str) -> None:
+    def _run_reselect(self, day: str, allow_outside_window: bool = False) -> None:
         target = _parse_date(day)
         if not target:
             raise FrameError("日期格式应为 YYYY-MM-DD")
@@ -975,6 +1024,7 @@ class FrameManager:
             running=True, action="reselect", date=target.isoformat(),
             message=f"正在重新选片 {target.isoformat()}…", error=None,
             started_at=now.isoformat(), finished_at=None,
+            total=1, completed=0, failed=0, percent=0.0,
         )
         try:
             client = _webdav_client(frame_settings)
@@ -982,24 +1032,40 @@ class FrameManager:
             exclude = set()
             if existing and existing.get("photo_id"):
                 exclude.add(int(existing["photo_id"]))
-            rec = self._generate_and_upload(target, settings, client, exclude_ids=exclude)
+            rec = self._generate_and_upload(
+                target, settings, client, exclude_ids=exclude,
+                allow_outside_window=allow_outside_window,
+            )
             self._invalidate_remote()
             self._set_state(
                 running=False, action=None, date=None,
                 message=f"{target.isoformat()} 已重新选片并替换坚果云文件",
                 error=None, finished_at=datetime.now().isoformat(), last_summary=None,
+                total=1, completed=1, failed=0, percent=100.0,
             )
             logger.info("电子相框：%s 重新选片完成（%s）", target.isoformat(), rec.get("photo_filename") or "?")
         except Exception as exc:
             self._set_state(
                 running=False, action=None, date=None, message="重新选片失败",
                 error=str(exc), finished_at=datetime.now().isoformat(),
+                total=1, completed=0, failed=1, percent=0.0,
             )
             logger.error("电子相框：%s 重新选片失败：%s", day, exc)
             raise
 
-    def _generate_and_upload(self, target: date, settings: dict, client: WebDAVClient, *, exclude_ids: Optional[set[int]] = None) -> dict:
-        result = generate_for_date(target, settings, exclude_ids=exclude_ids)
+    def _generate_and_upload(
+        self,
+        target: date,
+        settings: dict,
+        client: WebDAVClient,
+        *,
+        exclude_ids: Optional[set[int]] = None,
+        mark_displayed: bool = False,
+        allow_outside_window: bool = False,
+    ) -> dict:
+        result = generate_for_date(
+            target, settings, exclude_ids=exclude_ids, allow_outside_window=allow_outside_window
+        )
         filename = f"{target.isoformat()}.bin"
         client.put_file(filename, result["bin_data"])
         bin_path = FRAME_BIN_DIR / filename
@@ -1007,6 +1073,7 @@ class FrameManager:
         _atomic_write(bin_path, result["bin_data"])
         _atomic_write(preview_path, result["preview_data"])
         item = result["item"]
+        result["selection_json"]["mark_displayed"] = mark_displayed
         rec = {
             "photo_id": item.get("id"),
             "photo_path": item.get("path") or "",
@@ -1022,6 +1089,11 @@ class FrameManager:
             "uploaded_at": _uploaded_at(),
         }
         db.upsert_frame_output(target, rec)
+        if mark_displayed:
+            try:
+                db.mark_frame_displayed(item.get("id"))
+            except Exception as exc:
+                logger.warning("电子相框：照片 %s 标记已展示失败：%s", item.get("id"), exc)
         return {"filename": filename, "photo_filename": item.get("filename"), "bin_size": len(result["bin_data"])}
 
     def _invalidate_remote(self) -> None:

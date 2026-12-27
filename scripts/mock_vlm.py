@@ -71,15 +71,19 @@ class Handler(BaseHTTPRequestHandler):
             content = json.dumps({"ok": True, "reason": "测试通过：主要人物完整", "crop": None}, ensure_ascii=False)
         elif "memory_score" in system:
             has_face_context = "已识别人物" in user_text
+            has_relation_context = "已识别人物关系" in user_text
             if has_face_context:
                 print("[mock-vlm] face-context received", flush=True)
+            if has_relation_context:
+                print("[mock-vlm] relation-context received", flush=True)
             content = json.dumps(
                 {
                     "caption": "这是一张测试照片，画面干净，适合用来验证分析流程。",
                     "type": "日常",
                     "memory_score": 80.0,
                     "beauty_score": 70.0,
-                    "reason": "测试用固定评分" + ("（已收到人脸上下文）" if has_face_context else ""),
+                    "reason": "测试用固定评分" + ("（已收到人脸上下文）" if has_face_context else "")
+                    + ("（已收到人物关系）" if has_relation_context else ""),
                 },
                 ensure_ascii=False,
             )
