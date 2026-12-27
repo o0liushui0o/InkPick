@@ -99,6 +99,12 @@ CREATE TABLE IF NOT EXISTS photos (
     face_error TEXT,
     face_count INTEGER NOT NULL DEFAULT 0,
     face_recognized_at TIMESTAMPTZ,
+    content_hash TEXT,
+    perceptual_hash TEXT,
+    sharpness DOUBLE PRECISION,
+    capture_ts DOUBLE PRECISION,
+    duplicate_of BIGINT,
+    burst_group TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (album_id, path)
@@ -118,8 +124,17 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_count INTEGER NOT NULL DEFAULT 
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS face_recognized_at TIMESTAMPTZ;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS frame_displayed BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS frame_displayed_at TIMESTAMPTZ;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS content_hash TEXT;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS perceptual_hash TEXT;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS sharpness DOUBLE PRECISION;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS capture_ts DOUBLE PRECISION;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS duplicate_of BIGINT;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS burst_group TEXT;
 CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
 CREATE INDEX IF NOT EXISTS idx_photos_frame_displayed ON photos(frame_displayed);
+CREATE INDEX IF NOT EXISTS idx_photos_content_hash ON photos(content_hash);
+CREATE INDEX IF NOT EXISTS idx_photos_duplicate_of ON photos(duplicate_of);
+CREATE INDEX IF NOT EXISTS idx_photos_burst_group ON photos(burst_group);
 
 CREATE TABLE IF NOT EXISTS persons (
     id BIGSERIAL PRIMARY KEY,
@@ -338,6 +353,103 @@ def reset_setting_section(section: str) -> dict:
     return default
 
 
+def _hamming_hex(a: str, b: str) -> int:
+    try:
+        return (int(str(a), 16) ^ int(str(b), 16)).bit_count()
+    except Exception:
+        return 999
+
+
+def recompute_photo_groups() -> None:
+    """Recompute exact-duplicate links and burst groups across the library.
+
+    Exact duplicates are grouped by SHA-256; one primary remains analysable and
+    others get status='duplicate'.  Near-duplicates are grouped by capture time
+    (within 3 seconds) plus dHash Hamming distance (<= 10 bits); exact duplicates
+    are excluded from burst grouping.
+    """
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute(
+            "SELECT id, content_hash, status, duplicate_of, perceptual_hash, capture_ts "
+            "FROM photos ORDER BY id"
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        by_hash: dict[str, list[dict]] = {}
+        for row in rows:
+            h = row.get("content_hash")
+            if h:
+                by_hash.setdefault(str(h), []).append(row)
+        updates: list[tuple] = []
+        for group in by_hash.values():
+            primaries = [r for r in group if r.get("status") != "duplicate"]
+            primary = min(primaries or group, key=lambda r: int(r["id"]))
+            for row in group:
+                rid = int(row["id"])
+                if rid == int(primary["id"]):
+                    if row.get("status") == "duplicate" or row.get("duplicate_of") is not None:
+                        updates.append((
+                            "UPDATE photos SET status='pending', duplicate_of=NULL, attempts=0, error=NULL, "
+                            "face_status='pending', face_attempts=0, face_error=NULL, face_count=0, "
+                            "face_recognized_at=NULL, updated_at=now() WHERE id=%s",
+                            (rid,),
+                        ))
+                else:
+                    if row.get("status") != "duplicate" or int(row.get("duplicate_of") or 0) != int(primary["id"]):
+                        updates.append((
+                            "UPDATE photos SET status='duplicate', duplicate_of=%s, updated_at=now() WHERE id=%s",
+                            (int(primary["id"]), rid),
+                        ))
+        for sql, params in updates:
+            cur.execute(sql, params)
+        # Refresh the in-memory statuses before burst grouping.
+        cur.execute("SELECT id, status, duplicate_of, perceptual_hash, capture_ts FROM photos ORDER BY id")
+        rows = [dict(r) for r in cur.fetchall()]
+
+    rows.sort(key=lambda r: (r.get("capture_ts") is None, float(r.get("capture_ts") or 0), int(r["id"])))
+    burst_updates: list[tuple] = []
+    groups: list[dict] = []
+    for row in rows:
+        rid = int(row["id"])
+        if row.get("status") == "duplicate" or row.get("duplicate_of") is not None:
+            burst_updates.append((None, rid))
+            continue
+        phash = row.get("perceptual_hash")
+        ts = row.get("capture_ts")
+        if not phash or ts is None:
+            burst_updates.append((None, rid))
+            continue
+        ts = float(ts)
+        target = None
+        for group in groups:
+            if abs(ts - group["ts"]) <= 3.0 and _hamming_hex(str(phash), group["hash"]) <= 10:
+                target = group
+                break
+        if target is None:
+            target = {"ts": ts, "hash": str(phash), "anchor_id": rid, "ids": []}
+            groups.append(target)
+        target["ids"].append(rid)
+    for group in groups:
+        if len(group["ids"]) < 2:
+            for rid in group["ids"]:
+                burst_updates.append((None, rid))
+            continue
+        key = f"b:{group['anchor_id']}"
+        for rid in group["ids"]:
+            burst_updates.append((key, rid))
+    # De-duplicate update targets and compare with current values.
+    current = {int(r["id"]): r.get("burst_group") for r in rows}
+    desired: dict[int, Optional[str]] = {}
+    for key, rid in burst_updates:
+        desired[rid] = key
+    with conn() as c:
+        cur = _cur(c)
+        for rid, key in desired.items():
+            if (current.get(rid) or None) != key:
+                cur.execute("UPDATE photos SET burst_group=%s, updated_at=now() WHERE id=%s", (key, rid))
+
+
 def list_frame_candidates() -> list[dict]:
     """Photos eligible for the picture-frame selector (analyzed, dated, not screenshots)."""
     ensure_schema()
@@ -348,9 +460,11 @@ def list_frame_candidates() -> list[dict]:
             SELECT id, album_id, path, filename, memory_score, beauty_score,
                    caption, side_caption, type, exif_date, exif_city,
                    exif_gps_lat, exif_gps_lon, exif_datetime, width, height,
+                   sharpness, burst_group, face_count,
                    frame_displayed, frame_displayed_at
             FROM photos
             WHERE status = 'analyzed' AND memory_score IS NOT NULL
+              AND duplicate_of IS NULL
               AND exif_date IS NOT NULL AND exif_date <> ''
               AND lower(path) NOT LIKE '%screenshot%'
               AND lower(filename) NOT LIKE '%screenshot%'

@@ -849,6 +849,10 @@ def api_albums_delete(aid: int):
         row = cur.fetchone()
     if not row:
         return _bad("相册不存在", 404)
+    try:
+        db.recompute_photo_groups()
+    except Exception:
+        logger.exception("failed to recompute groups after album delete")
     logger.info("album %s deleted (with its photo records)", aid)
     return jsonify(ok=True)
 
@@ -1418,7 +1422,7 @@ def _photo_filters(args) -> tuple[str, list]:
         where.append("p.album_id = %s")
         params.append(int(album_id))
     status = val("status")
-    if status in ("analyzed", "pending", "failed"):
+    if status in ("analyzed", "pending", "failed", "duplicate"):
         where.append("p.status = %s")
         params.append(status)
     face_status = val("face_status")
@@ -1430,6 +1434,13 @@ def _photo_filters(args) -> tuple[str, list]:
         where.append("p.frame_displayed = TRUE")
     elif displayed in ("no", "false", "0"):
         where.append("p.frame_displayed = FALSE")
+    dedupe = val("dedupe")
+    if dedupe == "duplicate":
+        where.append("p.duplicate_of IS NOT NULL")
+    elif dedupe == "burst":
+        where.append("p.duplicate_of IS NULL AND p.burst_group IS NOT NULL")
+    elif dedupe == "normal":
+        where.append("p.duplicate_of IS NULL AND p.burst_group IS NULL")
     person_id = val("person_id")
     if person_id.isdigit():
         where.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_id = %s)")
@@ -1512,7 +1523,8 @@ def api_photos_list():
             "p.exif_date, p.exif_datetime, p.exif_city, p.exif_gps_lat, p.exif_gps_lon, "
             "p.width, p.height, p.orientation, p.model_used, p.analyzed_at, p.edited_at, "
             "p.updated_at, p.cost_seconds, p.attempts, p.error, p.file_size, "
-            "p.face_status, p.face_count, p.face_error, p.frame_displayed, p.frame_displayed_at "
+            "p.face_status, p.face_count, p.face_error, p.frame_displayed, p.frame_displayed_at, "
+            "p.duplicate_of, p.burst_group, p.sharpness "
             "FROM photos p JOIN albums a ON a.id = p.album_id "
             f"WHERE {where_sql} ORDER BY {sort} LIMIT %s OFFSET %s",
             params + [page_size, offset],
@@ -1533,7 +1545,8 @@ def api_photos_export():
             "p.exif_make, p.exif_model, p.exif_iso, p.exif_exposure_time, p.exif_f_number, p.exif_focal_length, "
             "p.exif_gps_lat, p.exif_gps_lon, p.exif_gps_alt, p.width, p.height, p.orientation, "
             "p.model_used, p.side_model_used, p.cost_seconds, p.analyzed_at, p.edited_at, p.attempts, p.error, "
-            "p.face_status, p.face_count, p.frame_displayed, p.frame_displayed_at "
+            "p.face_status, p.face_count, p.frame_displayed, p.frame_displayed_at, "
+            "p.duplicate_of, p.burst_group, p.sharpness "
             "FROM photos p JOIN albums a ON a.id = p.album_id "
             f"WHERE {where_sql} ORDER BY p.id ASC LIMIT 200000",
             params,
@@ -1546,6 +1559,7 @@ def api_photos_export():
         "exif_gps_lat", "exif_gps_lon", "exif_gps_alt", "width", "height", "orientation",
         "model_used", "side_model_used", "cost_seconds", "analyzed_at", "edited_at", "attempts", "error",
         "face_status", "face_count", "frame_displayed", "frame_displayed_at",
+        "duplicate_of", "burst_group", "sharpness",
     ]
     buf = io.StringIO()
     buf.write("\ufeff")
@@ -1628,6 +1642,10 @@ def api_photos_delete(pid: int):
         row = cur.fetchone()
     if not row:
         return _bad("照片不存在", 404)
+    try:
+        db.recompute_photo_groups()
+    except Exception:
+        logger.exception("failed to recompute groups after photo delete")
     return jsonify(ok=True)
 
 
@@ -1711,7 +1729,7 @@ def api_overview():
             counts.update(dict(cur.fetchone()))
             cur.execute("SELECT COUNT(*) AS photos FROM photos")
             counts["photos"] = int(cur.fetchone()["photos"])
-            for st in ("analyzed", "pending", "failed"):
+            for st in ("analyzed", "pending", "failed", "duplicate"):
                 cur.execute("SELECT COUNT(*) AS n FROM photos WHERE status = %s", (st,))
                 counts[f"photos_{st}"] = int(cur.fetchone()["n"])
             cur.execute(

@@ -258,6 +258,7 @@ function photoStatusBadge(s) {
     analyzed: ['已分析', 'ok'],
     pending: ['待分析', ''],
     failed: ['失败', 'err'],
+    duplicate: ['重复副本', 'warn'],
   };
   const [label, cls] = map[s] || [s || '—', ''];
   return `<span class="badge ${cls}">${label}</span>`;
@@ -1613,9 +1614,10 @@ async function renderGallery() {
       <form id="gallery-filter" class="filter-bar">
         <div class="filter-grid">
           <label>相册<select name="album_id"><option value="">全部相册</option>${albums.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
-          <label>状态<select name="status"><option value="">全部状态</option><option value="analyzed">已分析</option><option value="pending">待分析</option><option value="failed">失败</option></select></label>
+          <label>状态<select name="status"><option value="">全部状态</option><option value="analyzed">已分析</option><option value="pending">待分析</option><option value="failed">失败</option><option value="duplicate">重复副本</option></select></label>
           <label>人脸<select name="face_status"><option value="">不限</option><option value="pending">待识别</option><option value="processing">识别中</option><option value="done">已识别</option><option value="failed">识别失败</option></select></label>
           <label>相框展示<select name="displayed"><option value="">不限</option><option value="no">未展示</option><option value="yes">已展示</option></select></label>
+          <label>去重状态<select name="dedupe"><option value="">不限</option><option value="normal">正常</option><option value="burst">连拍组</option><option value="duplicate">重复副本</option></select></label>
           <label>回忆分 ≥<input type="number" name="min_memory" min="0" max="100" step="0.1" placeholder="0"></label>
           <label>美观分 ≥<input type="number" name="min_beauty" min="0" max="100" step="0.1" placeholder="0"></label>
           <label>一句话文案<select name="has_side"><option value="">不限</option><option value="yes">已有</option><option value="no">没有</option></select></label>
@@ -1664,7 +1666,7 @@ function galleryParams(page) {
   const form = document.getElementById('gallery-filter');
   const params = new URLSearchParams();
   if (!form) return params;
-  for (const name of ['album_id', 'status', 'face_status', 'displayed', 'min_memory', 'min_beauty', 'has_side', 'has_gps', 'type', 'date_from', 'date_to', 'analyzed_from', 'analyzed_to', 'sort', 'search']) {
+  for (const name of ['album_id', 'status', 'face_status', 'displayed', 'dedupe', 'min_memory', 'min_beauty', 'has_side', 'has_gps', 'type', 'date_from', 'date_to', 'analyzed_from', 'analyzed_to', 'sort', 'search']) {
     const v = fv(form, name);
     if (v) params.set(name, v);
   }
@@ -1709,6 +1711,9 @@ function photoCardHtml(it) {
     ? `<span class="badge blue">人脸 ${it.face_count}</span>`
     : (it.face_status === 'failed' ? '<span class="badge err">人脸失败</span>' : '');
   const displayedHtml = it.frame_displayed ? '<span class="badge ok">相框已展示</span>' : '';
+  const dupHtml = it.duplicate_of
+    ? `<span class="badge warn">重复副本 #${it.duplicate_of}</span>`
+    : (it.burst_group ? '<span class="badge warn">连拍组</span>' : '');
   return `<div class="photo-card" data-action="photo-open" data-id="${it.id}">
     <div class="photo-thumb">
       <img loading="lazy" src="/api/photos/${it.id}/thumbnail?w=480" alt="${esc(it.filename)}" onerror="this.style.display='none'">
@@ -1718,7 +1723,7 @@ function photoCardHtml(it) {
     <div class="photo-body">
       <div class="photo-side ${it.side_caption ? '' : 'empty-side'}">${esc(it.side_caption || '暂无一句话文案')}</div>
       <div class="photo-caption">${esc(truncate(it.caption || '', 80) || '暂无描述')}</div>
-      <div class="photo-meta muted small">${esc(it.album_name)} · ${esc(it.filename)}${it.exif_city ? ' · ' + esc(it.exif_city) : ''} ${faceHtml} ${displayedHtml}</div>
+      <div class="photo-meta muted small">${esc(it.album_name)} · ${esc(it.filename)}${it.exif_city ? ' · ' + esc(it.exif_city) : ''} ${faceHtml} ${displayedHtml} ${dupHtml}</div>
     </div>
   </div>`;
 }
@@ -1761,7 +1766,7 @@ async function openPhotoModal(id) {
   const html = `<div class="detail-layout">
     <div class="detail-image"><img src="/api/photos/${p.id}/image" alt="${esc(p.filename)}"></div>
     <div class="detail-form">
-      <div class="row-title">${photoStatusBadge(p.status)} ${p.frame_displayed ? '<span class="badge ok">相框已展示</span>' : '<span class="badge">相框未展示</span>'} <span class="muted small">#${p.id} · ${esc(p.album_name)}</span></div>
+      <div class="row-title">${photoStatusBadge(p.status)} ${p.frame_displayed ? '<span class="badge ok">相框已展示</span>' : '<span class="badge">相框未展示</span>'} ${p.duplicate_of ? `<span class="badge warn">与照片 #${p.duplicate_of} 完全相同</span>` : ''} ${p.burst_group ? `<span class="badge warn">连拍组 ${esc(p.burst_group)}</span>` : ''} <span class="muted small">#${p.id} · ${esc(p.album_name)}</span></div>
       <div class="path mono">${esc(p.path)}</div>
       <div class="field-row">
         <label>回忆分 memory_score<input type="number" name="memory_score" step="0.1" min="0" max="100" value="${p.memory_score ?? ''}"></label>

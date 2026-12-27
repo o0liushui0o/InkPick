@@ -69,6 +69,18 @@ def main() -> None:
     check(len(attempts) >= 3 and attempts[0]["id"] in ids, "attempt order starts with a primary candidate")
     check(len(info4.get("primary_ids", [])) == 3, "candidate metadata records the primary pool")
 
+    burst_items = [
+        {"id": 10, "burst_group": "b:10", "beauty_score": 80.0, "sharpness": 100.0, "memory_score": 75.0, "face_count": 2},
+        {"id": 11, "burst_group": "b:10", "beauty_score": 90.0, "sharpness": 50.0, "memory_score": 75.0, "face_count": 2},
+        {"id": 12, "burst_group": "b:10", "beauty_score": 90.0, "sharpness": 200.0, "memory_score": 75.0, "face_count": 2},
+        {"id": 13, "burst_group": "b:13", "beauty_score": 50.0, "sharpness": 20.0, "memory_score": 60.0, "face_count": 1},
+        {"id": 14, "burst_group": None, "beauty_score": 40.0, "sharpness": 10.0, "memory_score": 50.0, "face_count": 0},
+    ]
+    check(
+        inkframe._burst_representatives(burst_items) == {12, 13, 14},
+        "burst groups keep only the best beauty/sharpness representative",
+    )
+
     check(
         set(inkframe.E6_NIBBLES) == {0, 1, 2, 3, 5, 6} and inkframe.BIN_BYTES == 192000,
         "Waveshare E6 4bpp geometry and nibble values",
@@ -135,6 +147,13 @@ def main() -> None:
     src_path = Path("/tmp/inkframe-selftest-src.jpg")
     src_image = crop.resize((640, 480))
     src_image.save(src_path, "JPEG", quality=90)
+    signature = analyzer.photo_signature(src_path)
+    check(
+        bool(signature.get("content_hash")) and len(signature["content_hash"]) == 64
+        and bool(signature.get("perceptual_hash")) and len(signature["perceptual_hash"]) == 16
+        and signature.get("sharpness") is not None and signature.get("capture_ts") is not None,
+        "scan signature provides SHA-256, dHash, sharpness and capture time",
+    )
     fake_item = {
         "id": 1, "filename": src_path.name, "path": str(src_path),
         "memory": 90.0, "exif_date": "2024-05-20", "md": "05-20",

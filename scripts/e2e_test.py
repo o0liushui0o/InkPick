@@ -268,7 +268,10 @@ def main() -> None:
     family_dir = Path(ALBUMS_HOST) / "test_family"
     src = family_dir / "family2.jpg"
     dst = family_dir / "family4.jpg"
+    # Same visual content but different bytes: it must not be treated as an
+    # exact duplicate, so the incremental test still exercises a new analysis.
     shutil.copyfile(src, dst)
+    dst.write_bytes(dst.read_bytes() + b"\n")
     job, logs = run_job("incremental")
     ok(job["status"] == "completed" and job["succeeded"] == 1, f"incremental new file succeeded 1 (got {job['succeeded']})")
     ok(get_photos(f"album_id={fam_album}&search=family4")["total"] == 1, "new file in gallery")
@@ -766,6 +769,56 @@ def main() -> None:
         time.sleep(1)
     ok(auto_ok, "photo frame scheduler auto-runs the daily check after enabling")
     api("/api/settings/photo_frame", "PUT", {"enabled": False})
+
+    # 15d. duplicate + burst dedupe fixtures
+    host_albums = Path(ALBUMS_HOST).resolve().as_posix()
+    cp = subprocess.run(
+        f'{docker_cmd} run --rm --entrypoint python -v "{host_albums}:/out" '
+        f'ghcr.io/o0liushui0o/inkpick:latest /app/scripts/make_dedupe_images.py /out',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0, f"generate dedupe fixtures: {cp.stderr[:200]}")
+    code, ad2 = api("/api/albums")
+    dedupe_album = next((a for a in ad2.get("albums", []) if a["path"] == "/albums/test_dedupe"), None)
+    if dedupe_album is None:
+        code, d = api("/api/albums", "POST", {"name": "test_dedupe", "path": "/albums/test_dedupe", "enabled": True})
+        ok(code == 201, "add dedupe test album")
+        dedupe_album = d["album"]
+    dedupe_album_id = int(dedupe_album["id"])
+    job, _ = run_job("incremental")
+    ok(
+        job.get("status") == "completed" and job.get("total") == 3 and job.get("succeeded") == 3,
+        "incremental analyzes burst frames but skips exact duplicate",
+    )
+    code, dp = api(f"/api/photos?album_id={dedupe_album_id}&page_size=100")
+    dedupe_items = dp.get("items") or []
+    dedupe_by_name = {p["filename"]: p for p in dedupe_items}
+    ok(len(dedupe_items) == 4, "dedupe album has 4 records")
+    dup = dedupe_by_name.get("dup_family1.jpg") or {}
+    ok(
+        dup.get("status") == "duplicate" and dup.get("duplicate_of") == fam1["id"]
+        and dup.get("memory_score") is None and dup.get("model_used") is None,
+        "exact duplicate is linked and not analysed",
+    )
+    burst_rows = [dedupe_by_name.get(n) for n in ("burst_1.jpg", "burst_2.jpg", "burst_3.jpg")]
+    burst_groups = {r.get("burst_group") for r in burst_rows if r}
+    ok(
+        len(burst_rows) == 3 and all(r and r.get("status") == "analyzed" for r in burst_rows)
+        and len(burst_groups) == 1 and None not in burst_groups,
+        "similar burst frames share one burst group",
+    )
+    code, d = api("/api/photos?status=duplicate&page_size=100")
+    ok(
+        code == 200 and any(p.get("id") == dup.get("id") for p in d.get("items", [])),
+        "gallery status filter finds duplicate copies",
+    )
+    code, d = api("/api/photos?dedupe=burst&page_size=100")
+    ok(code == 200 and d.get("total", 0) >= 3, "gallery dedupe filter finds burst group")
+    code, fs = api("/api/faces/status")
+    ok(
+        code == 200 and (fs.get("face", {}).get("counts", {}) or {}).get("photos") == 8,
+        "face task total excludes duplicate records",
+    )
 
     # 16. DB down/up detection
     docker_cmd = f'"{DOCKER}"' if (os.name == "nt" or " " in DOCKER) else DOCKER

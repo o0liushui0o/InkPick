@@ -1561,7 +1561,8 @@ def face_status_counts() -> dict:
                 "COUNT(*) FILTER (WHERE face_status='pending') AS face_pending, "
                 "COUNT(*) FILTER (WHERE face_status='processing') AS face_processing, "
                 "COUNT(*) FILTER (WHERE face_status='done') AS face_done, "
-                "COUNT(*) FILTER (WHERE face_status='failed') AS face_failed FROM photos"
+                "COUNT(*) FILTER (WHERE face_status='failed') AS face_failed FROM photos "
+                "WHERE duplicate_of IS NULL"
             )
             row = cur.fetchone()
             counts.update({k: int(v or 0) for k, v in (row or {}).items()})
@@ -1640,7 +1641,7 @@ class FaceManager:
                 cur = c.cursor()
                 cur.execute(
                     "SELECT 1 FROM photos WHERE face_status IN ('pending','failed') "
-                    "AND face_attempts < %s LIMIT 1",
+                    "AND duplicate_of IS NULL AND face_attempts < %s LIMIT 1",
                     (int(max_attempts),),
                 )
                 return cur.fetchone() is not None
@@ -1657,7 +1658,7 @@ class FaceManager:
             if priority:
                 cur.execute(
                     "SELECT id, path, filename FROM photos WHERE id = ANY(%s) "
-                    "AND face_status IN ('pending','failed') AND face_attempts < %s "
+                    "AND duplicate_of IS NULL AND face_status IN ('pending','failed') AND face_attempts < %s "
                     "ORDER BY CASE face_status WHEN 'pending' THEN 0 ELSE 1 END, id "
                     "LIMIT 1 FOR UPDATE SKIP LOCKED",
                     (priority, max_attempts),
@@ -1671,8 +1672,8 @@ class FaceManager:
                     )
                     return dict(row)
             cur.execute(
-                "SELECT id, path, filename FROM photos WHERE face_status IN ('pending','failed') "
-                "AND face_attempts < %s "
+                "SELECT id, path, filename FROM photos WHERE duplicate_of IS NULL "
+                "AND face_status IN ('pending','failed') AND face_attempts < %s "
                 "ORDER BY CASE face_status WHEN 'pending' THEN 0 ELSE 1 END, face_attempts ASC, id ASC "
                 "LIMIT 1 FOR UPDATE SKIP LOCKED",
                 (max_attempts,),

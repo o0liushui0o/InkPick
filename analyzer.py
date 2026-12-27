@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageFilter, ImageOps, ImageStat
 import pillow_heif
 
 import config
@@ -715,6 +716,81 @@ _CITY_INDEX = CityIndex(config.CITY_CSV)
 # ---------------------------------------------------------------------------
 
 
+def _parse_capture_datetime(value: Any) -> Optional[float]:
+    if not value:
+        return None
+    raw = str(value).strip()
+    for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw[:19], fmt).timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def photo_signature(path: Path) -> dict:
+    """Cheap scan-time metadata: content hash, dHash, sharpness and capture time.
+
+    The content hash is always computed; image-derived fields degrade to NULL
+    for files Pillow cannot decode.  capture_ts falls back to file mtime so
+    bursts without EXIF timestamps can still be grouped.
+    """
+    try:
+        raw = path.read_bytes()
+        content_hash = hashlib.sha256(raw).hexdigest()
+    except OSError:
+        content_hash = None
+    try:
+        stat = path.stat()
+        fallback_ts = float(stat.st_mtime)
+    except OSError:
+        fallback_ts = None
+    perceptual_hash = None
+    sharpness = None
+    capture_ts = fallback_ts
+    try:
+        with Image.open(path) as opened:
+            try:
+                exif = opened.getexif()
+                raw_dt = exif.get(36867) or exif.get(306)
+                if not raw_dt:
+                    try:
+                        exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+                        if exif_ifd:
+                            raw_dt = exif_ifd.get(0x9003)
+                    except Exception:
+                        pass
+                parsed_ts = _parse_capture_datetime(raw_dt)
+                if parsed_ts is not None:
+                    capture_ts = parsed_ts
+            except Exception:
+                pass
+            img = ImageOps.exif_transpose(opened)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            gray = img.convert("L")
+            small = gray.resize((9, 8), Image.LANCZOS)
+            pixels = list(small.getdata())
+            bits = 0
+            for y in range(8):
+                row = y * 9
+                for x in range(8):
+                    bits = (bits << 1) | (1 if pixels[row + x] > pixels[row + x + 1] else 0)
+            perceptual_hash = f"{bits:016x}"
+            edge_source = gray.copy()
+            edge_source.thumbnail((1024, 1024), Image.LANCZOS)
+            edges = edge_source.filter(ImageFilter.FIND_EDGES)
+            sharpness = float(ImageStat.Stat(edges).var[0])
+    except Exception:
+        pass
+    return {
+        "content_hash": content_hash,
+        "perceptual_hash": perceptual_hash,
+        "sharpness": sharpness,
+        "capture_ts": capture_ts,
+    }
+
+
 def scan_album_files(album: dict, scan_settings: dict) -> list[dict]:
     root = Path(str(album["path"]))
     if not root.exists():
@@ -771,26 +847,60 @@ def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -
         cur = c.cursor(cursor_factory=RealDictCursor)
         for f in files:
             cur.execute(
-                "SELECT id, file_size, file_mtime FROM photos WHERE album_id = %s AND path = %s",
+                "SELECT id, file_size, file_mtime, content_hash, perceptual_hash, sharpness, capture_ts "
+                "FROM photos WHERE album_id = %s AND path = %s",
                 (album["id"], f["path"]),
             )
             row = cur.fetchone()
+            changed_file = bool(row is not None and (
+                int(row["file_size"]) != f["size"] or abs(float(row["file_mtime"]) - f["mtime"]) > 0.001
+            ))
+            needs_signature = row is None or changed_file or not row.get("content_hash")
+            signature = photo_signature(Path(f["path"])) if needs_signature else None
             if row is None:
                 cur.execute(
-                    "INSERT INTO photos(album_id, path, filename, file_size, file_mtime, status) "
-                    "VALUES (%s, %s, %s, %s, %s, 'pending')",
-                    (album["id"], f["path"], f["filename"], f["size"], f["mtime"]),
+                    "INSERT INTO photos(album_id, path, filename, file_size, file_mtime, status, "
+                    "content_hash, perceptual_hash, sharpness, capture_ts) "
+                    "VALUES (%s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s)",
+                    (
+                        album["id"], f["path"], f["filename"], f["size"], f["mtime"],
+                        (signature or {}).get("content_hash"),
+                        (signature or {}).get("perceptual_hash"),
+                        (signature or {}).get("sharpness"),
+                        (signature or {}).get("capture_ts"),
+                    ),
                 )
                 added += 1
-            elif int(row["file_size"]) != f["size"] or abs(float(row["file_mtime"]) - f["mtime"]) > 0.001:
+            elif changed_file:
                 cur.execute(
                     "UPDATE photos SET filename=%s, file_size=%s, file_mtime=%s, status='pending', "
                     "attempts=0, error=NULL, face_status='pending', face_attempts=0, face_error=NULL, "
-                    "face_count=0, face_recognized_at=NULL, updated_at=now() WHERE id=%s",
-                    (f["filename"], f["size"], f["mtime"], row["id"]),
+                    "face_count=0, face_recognized_at=NULL, content_hash=%s, perceptual_hash=%s, "
+                    "sharpness=%s, capture_ts=%s, updated_at=now() WHERE id=%s",
+                    (
+                        f["filename"], f["size"], f["mtime"],
+                        (signature or {}).get("content_hash"),
+                        (signature or {}).get("perceptual_hash"),
+                        (signature or {}).get("sharpness"),
+                        (signature or {}).get("capture_ts"),
+                        row["id"],
+                    ),
                 )
                 changed_ids.append(int(row["id"]))
                 changed += 1
+            elif signature is not None and (
+                row.get("perceptual_hash") != signature.get("perceptual_hash")
+                or row.get("sharpness") != signature.get("sharpness")
+                or row.get("capture_ts") != signature.get("capture_ts")
+            ):
+                cur.execute(
+                    "UPDATE photos SET content_hash=%s, perceptual_hash=%s, sharpness=%s, capture_ts=%s, "
+                    "updated_at=now() WHERE id=%s",
+                    (
+                        signature.get("content_hash"), signature.get("perceptual_hash"),
+                        signature.get("sharpness"), signature.get("capture_ts"), row["id"],
+                    ),
+                )
 
         if changed_ids:
             cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (changed_ids,))
@@ -811,6 +921,10 @@ def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -
             "UPDATE albums SET last_scan_at = now(), last_scan_found = %s WHERE id = %s",
             (len(files), album["id"]),
         )
+    try:
+        db.recompute_photo_groups()
+    except Exception:
+        logger.exception("failed to recompute duplicate/burst groups")
     if thumb_names:
         for name in thumb_names:
             try:
@@ -828,11 +942,12 @@ def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -
 def select_targets(kind: str, album_ids: Optional[list[int]], force: bool, analysis_settings: dict) -> list[dict]:
     from psycopg2.extras import RealDictCursor
 
-    where: list[str] = []
+    where: list[str] = ["duplicate_of IS NULL"]
     params: list[Any] = []
     if album_ids:
         where.append("album_id = ANY(%s)")
         params.append(list(album_ids))
+
     if not (force or kind == "full"):
         if analysis_settings.get("retry_failed", True):
             where.append("(status = 'pending' OR (status = 'failed' AND attempts < %s))")

@@ -101,6 +101,34 @@ def _parse_date(value: Any) -> Optional[date]:
         return None
 
 
+def _burst_representatives(items: list[dict]) -> set[int]:
+    """One candidate per burst group; ungrouped photos stay independent."""
+    groups: dict[str, list[dict]] = {}
+    reps: set[int] = set()
+    for item in items:
+        key = item.get("burst_group")
+        if key:
+            groups.setdefault(str(key), []).append(item)
+        else:
+            reps.add(int(item["id"]))
+    for group in groups.values():
+        if len(group) == 1:
+            reps.add(int(group[0]["id"]))
+            continue
+        best = max(
+            group,
+            key=lambda p: (
+                float(p.get("beauty_score") or 0.0),
+                float(p.get("sharpness") or 0.0),
+                float(p.get("memory_score") or 0.0),
+                int(p.get("face_count") or 0),
+                -int(p["id"]),
+            ),
+        )
+        reps.add(int(best["id"]))
+    return reps
+
+
 def _photo_items() -> list[dict]:
     items: list[dict] = []
     for row in db.list_frame_candidates():
@@ -650,7 +678,9 @@ def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set
                       allow_outside_window: bool = False) -> dict:
     """Select, AI-validate/crop, dither and render one date.  Nothing is uploaded."""
     frame_settings = settings.get("photo_frame") or {}
-    items = _photo_items()
+    all_items = _photo_items()
+    reps = _burst_representatives(all_items)
+    items = [p for p in all_items if int(p["id"]) in reps]
     if not items:
         raise FrameError("没有可用的已分析照片（需要分析完成且带拍摄日期）")
     count = max(1, int(frame_settings.get("candidate_count") or 5))
@@ -721,6 +751,7 @@ def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set
                     "chosen_filename": item.get("filename"),
                     "chosen_memory_score": item.get("memory"),
                     "chosen_displayed_before": bool(item.get("displayed")),
+                    "chosen_burst_group": item.get("burst_group"),
                     "attempted_count": idx + 1,
                     "rejected": rejected,
                 },

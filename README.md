@@ -8,7 +8,7 @@
 - 数据库：PostgreSQL 16（容器 `inkpick-db`），由 `docker-compose.yml` 一并部署
 - 许可证：MIT（见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）
 
-> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
+> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
 
 ---
 
@@ -24,13 +24,13 @@
 | 扫描设置 | 支持扩展名、排除关键字（默认含 screenshot）、跳过截图、递归、清理已删除文件记录 |
 | 任务 | 增量分析（新增/变更/重试失败）、全量分析（全部重分析）、相册分析、单张重分析；任务队列汇总**分析 / 人脸识别 / 电子相框选片**全部类型，显示总量、已完成、进度条；实时进度；取消；历史记录；每张照片/渠道失败日志 |
 | 调度 | 定时增量（周期分钟）、每日定时全量（HH:MM）；上次/下次时间显示；有任务运行时不会重复入队 |
-| 图库 | 缩略图网格、筛选（相册/状态/人脸状态/相框展示/最低回忆分/最低美观分/有无一句话/有无 GPS/类型/拍摄日期/分析日期/全文搜索）、排序、分页、导出 CSV；照片卡片与详情显示“相框已展示”；点击查看大图与全部信息（描述、一句话、理由、EXIF、原始模型返回 JSON） |
+| 图库 | 缩略图网格、筛选（相册/状态含重复副本/人脸状态/相框展示/去重状态/最低回忆分/最低美观分/有无一句话/有无 GPS/类型/拍摄日期/分析日期/全文搜索）、排序、分页、导出 CSV；照片卡片与详情显示“相框已展示”“重复副本”“连拍组”；点击查看大图与全部信息（描述、一句话、理由、EXIF、原始模型返回 JSON） |
 | 图库编辑 | 直接修改 caption、side_caption、reason、type、memory_score、beauty_score；单张重新分析；删除记录（不删原图） |
 | 人脸识别 | 可选开启（默认关闭）的本地 InsightFace 人脸检测/识别；后台单线程；CPU/内存超阈值自动暂停、恢复后继续；模型默认走 HF 镜像加速（可改地址、可配代理），可手动下载并显示进度/速度；人脸自动聚合、合并、重新匹配/重新识别、标签、人物关系；得分时把人物姓名、标签与**人物关系**注入提示词；完全本地 CPU，不上传人脸服务 |
 | 数据库与系统 | 连接状态、延迟、PostgreSQL 版本、库名、脱敏连接串、数据库大小、各表数量与占用空间；应用/Python/平台/CPU/内存/磁盘/运行时长/路径/后台调度状态；`/healthz` 健康检查 |
 | 日志 | 应用日志与任务日志**最新在上**；默认“简洁模式”（把运行事件整理成中文，折叠错误堆栈），可切换“调试模式”查看原始日志与堆栈；下载原始日志；5MB 轮转保留 3 份；任务日志在任务行内查看 |
 | 安全 | 可选控制台密码（`INKPICK_ADMIN_PASSWORD`）；相册路径默认限制在 `/albums` 内；所有相册只读挂载；图片仅通过已入库记录读取 |
-| 电子相框 | 面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；复刻 InkTime“历史上的今天”选片（阈值可改、5 选 1）；AI 裁剪复检与一次重裁；OKLab + Burkes + DBS 6 色抖动；E6 4bpp `.bin`；坚果云 WebDAV 上传/清理/未来 30 天补齐；控制台 30 天预览与逐日重新选片 |
+| 电子相框 | 面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；复刻 InkTime“历史上的今天”选片（阈值可改、5 选 1）；**完全重复文件与连拍相似组每组只选一张最佳代表**；AI 裁剪复检与一次重裁；OKLab + Burkes + DBS 6 色抖动；E6 4bpp `.bin`；坚果云 WebDAV 上传/清理/未来 30 天补齐；控制台 30 天预览与逐日重新选片 |
 
 ## 目录结构
 
@@ -55,7 +55,8 @@ InkPick/
 │   ├── mock_vlm.py         # 测试用 OpenAI 兼容 mock 模型
 │   ├── mock_webdav.py      # 测试用内存 WebDAV 服务
 │   ├── make_test_images.py # 生成带 EXIF/GPS 的测试图
-│   ├── inkframe_selftest.py # 相框选片/裁剪/抖动/.bin 的自测
+│   ├── inkframe_selftest.py # 相框选片/裁剪/抖动/.bin/去重代表的自测
+│   ├── make_dedupe_images.py # 连拍/完全重复夹具生成
 │   └── e2e_test.py         # 端到端验证脚本
 ├── Dockerfile
 ├── docker-compose.yml          # 默认拉取 GHCR 已发布镜像 + PostgreSQL
@@ -111,7 +112,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.6.0"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.7.0"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -151,7 +152,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.6.0`、`1.6` 等（推送 `v1.6.0` 标签时生成）。
+- 版本标签：`1.7.0`、`1.7` 等（推送 `v1.7.0` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -165,7 +166,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.6.0 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.7.0 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
@@ -261,6 +262,7 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.6.0 docker compose up -d
 - AI 裁剪：先按 InkTime 方案把照片区域铺满裁剪为 480×700；把“原图 + 裁剪图”拼图发给视觉模型复查，只拦截“大问题”（人物只剩半张脸/半个头、主要人物被裁掉、主体被严重切断等），不要求人物居中；首次不通过时按 AI 返回的归一化裁剪框重裁，再复查一次；仍不通过就放弃这张照片并继续从剩余合格照片补选
 - 成品布局：480×700 照片区域 + 底部 100px 文案/拍摄日期/地点；与 InkTime 的排版一致，但底部文字使用实色，不参与抖动
 - 6 色成片：实测 Waveshare 7.3" Spectra 6 调色板，OKLab 匹配、Burkes 初始误差扩散、DBS 精修（观看距离默认 100cm）；输出 Waveshare E6 4bpp，192,000 字节，每字节两个像素，高 4 位在前；黑/白/黄/红/蓝/绿索引为 0/1/2/3/5/6
+- 去重：完全相同的文件只分析主记录；连拍相似组按“拍摄时间 ≤3 秒 + 感知哈希相近”分组，所有组员参与分析，但相框选片每组只保留美观分/清晰度/回忆分最佳的一张代表
 - 文件：坚果云数据目录下每天一个 `<YYYY-MM-DD>.bin`（日期是准备显示这张照片的日期）；程序只维护日期文件，不创建、不检查留白文件
 - 展示去重：自动补齐/每日选片后把选中的照片标记为“已展示”（照片详情、图库与筛选可见）；后续选片优先只用未展示照片，所有未展示候选耗尽后才允许回退到已展示照片。**手动“重新选片”生成的新照片保持“未展示”**，但仍优先从未展示池中选择
 - 每天 0 点（Asia/Shanghai）：先删除数据目录中今天之前的日期文件，再检查今天起未来 30 天；缺失（或字节数不对）的日期自动选片、生成、上传；已有正确尺寸的日期文件跳过
@@ -271,8 +273,17 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.6.0 docker compose up -d
 - 说明：首次完整生成 30 天会调用 30 次左右 AI 裁剪校验和 DBS，耗时较长；选片、裁剪、抖动全部在服务端完成，不占 ESP32 算力
 - 相关实现：`inkframe.py`（选片/裁剪/布局/抖动/调度）、`webdav.py`、`scripts/inkframe_selftest.py`
 
+### 重复与连拍去重
+- 扫描时对新照片/变更照片计算：SHA-256（完全相同文件）、dHash（感知哈希）、清晰度、拍摄时间；已有照片在下一次扫描时补齐这些字段（升级后请对相册执行一次扫描/增量分析）
+- **完全相同文件**：同一 SHA-256 只保留一条主记录参与分析；其他记录标记为 `status=duplicate` 和 `duplicate_of=主记录`，不进入分析、人脸识别或电子相框候选；图库状态筛选可见
+- **连拍相似照片**：拍摄时间相差 ≤3 秒且 dHash 汉明距离 ≤10 bit 的照片归为一个连拍组（跨相册全身分组）；组内全部参与分析，但电子相框选片只保留一个代表
+- 连拍代表按 `beauty_score` → 清晰度 → `memory_score` → `face_count` 排序选择；其他组员仍在图库中可见、可筛选，但不会作为相框候选
+- 图库新增“去重状态”筛选（正常 / 连拍组 / 重复副本），照片卡片和详情显示“重复副本 #id”“连拍组”；截图仍按路径/文件名关键字在扫描阶段跳过
+- 说明：当前版本只做自动去重，暂未提供“解除分组/手动改选某张组员”的界面按钮；完全重复文件跨相册去重。老照片必须先扫描补齐哈希/拍摄时间后才会进入分组
+- 相关实现：`analyzer.py`（`photo_signature`）、`db.py`（`recompute_photo_groups`）、`inkframe.py`（连拍代表过滤）
+
 ### 照片图库
-- 筛选：相册、状态、人脸状态、相框展示（已展示/未展示）、最低回忆分、最低美观分、有无一句话文案、有无 GPS、类型、拍摄日期范围、分析日期范围、全文搜索（也会搜人物姓名/标签）
+- 筛选：相册、状态（含重复副本）、人脸状态、相框展示（已展示/未展示）、去重状态（正常/连拍组/重复副本）、最低回忆分、最低美观分、有无一句话文案、有无 GPS、类型、拍摄日期范围、分析日期范围、全文搜索（也会搜人物姓名/标签）
 - 排序：最近分析、回忆分/美观分升降序、拍摄日期升降序、文件名
 - 网格：缩略图（按需生成并缓存到 `/data/thumbnails`）、回忆分/美观分角标、一句话文案、描述摘要、相册/文件名/城市
 - 点击打开详情：原图、可编辑文字与分数、人脸状态与人物标签、EXIF 摘要、EXIF 原始 JSON、模型原始 JSON；按钮：保存修改、重新分析、重新识别人脸、删除记录
@@ -336,7 +347,7 @@ INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.6.0 docker compose up -d
 - `settings(key, value jsonb, updated_at)`：分区配置（analysis / scoring / scan / schedule / face / photo_frame / prompts / general）
 - `channels`：模型渠道（name、provider、base_url、api_key、model_name、priority、enabled、timeout_sec、temperature_main、temperature_side、extra_headers、extra_body、**availability**、note）；`availability` 是 `[{days:[1..7], start:"HH:MM", end:"HH:MM"}]` 列表
 - `albums`：相册（name、path、enabled、recursive、skip_screenshots、extensions、last_scan_at、last_scan_found）
-- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`，以及相框展示标记 `frame_displayed`、`frame_displayed_at`）
+- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`，相框展示标记 `frame_displayed`、`frame_displayed_at`，去重字段 `content_hash`、`perceptual_hash`、`sharpness`、`capture_ts`、`duplicate_of`、`burst_group`；`status` 可为 pending/analyzed/failed/duplicate）
 - `persons`：人物（name、tags jsonb、note、cover_face_id）
 - `faces`：检测到的人脸（photo_id、person_id、bbox 归一化坐标、det_score、quality、embedding jsonb 512 维、thumb_name、source_width/source_height）；`person_id` 为空表示未分组
 - `person_relations`：人物关系（person_id、related_person_id、relation、note，方向为 A 是 B 的 relation）
@@ -390,7 +401,7 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | GET/POST | `/api/jobs` | 任务列表 / 创建（`{"kind":"full"|"incremental"|"album","album_ids":[...],"options":{"concurrency":..,"batch_limit":..,"allow_outside_window":..}}`） |
 | GET | `/api/jobs/<id>` | 任务详情 + 日志 |
 | POST | `/api/jobs/<id>/cancel` | 取消任务（排队中立即取消，运行中等待当前照片完成） |
-| GET | `/api/photos` | 图库查询（分页、筛选、排序；支持 `face_status`、`person_id`、`displayed=yes/no` 过滤，搜索含人物姓名/标签） |
+| GET | `/api/photos` | 图库查询（分页、筛选、排序；支持 `face_status`、`person_id`、`displayed=yes/no`、`dedupe=normal\|burst\|duplicate`、`status=duplicate` 过滤，搜索含人物姓名/标签） |
 | GET | `/api/photos/<id>` | 照片详情（含 EXIF/原始 JSON、`faces` 人脸列表） |
 | PATCH | `/api/photos/<id>` | 修改文字/分数 |
 | DELETE | `/api/photos/<id>` | 删除记录（不删除文件） |
@@ -523,18 +534,18 @@ python scripts/e2e_test.py --base http://localhost:8765 \
 docker run --rm --entrypoint python ghcr.io/o0liushui0o/inkpick:latest /app/scripts/inkframe_selftest.py
 ```
 
-`inkframe_selftest.py` 当前覆盖选片规则、阈值/回溯/兜底、裁剪框、4bpp 编解码、6 色抖动、AI 重裁/放弃，以及 AI 可用时段解析（含跨午夜、周末全天与星期/时间边界）。
+`inkframe_selftest.py` 当前共 35 项，覆盖选片规则、阈值/回溯/兜底、裁剪框、4bpp 编解码、6 色抖动、AI 重裁/放弃、扫描签名（SHA-256/dHash/清晰度/拍摄时间）、连拍代表选择，以及 AI 可用时段解析（含跨午夜、周末全天与星期/时间边界）。
 
 Windows 上宿主机的 `docker` 可能由 `~/.local/bin/docker.cmd` 提供，可加 `--docker "C:\Users\<你>\.local\bin\docker.cmd"`（脚本用它停/启 `inkpick-db` 验证数据库断连检测）。
 
 > Windows Git Bash 下 `$(pwd)` 得到的是 `/c/...`，本机 Docker 包装器不会转换这种路径；绑定挂载请直接写 `C:/Users/...`。脚本内的 `--albums-host` 仍是宿主机路径。
 
-测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、电子相框 WebDAV 密码掩码与保留、未来 30 天生成、4bpp 字节数与调色板、过期清理、不创建留白文件、已展示标记与手动重新选片保持未展示、AI 可用时段与手动覆盖、人物关系上下文、日志最新在前、全类型任务进度、自动调度、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **207** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
+测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、**完全重复文件不分析/状态关联、连拍分组、相框每组只选最佳代表**、电子相框 WebDAV 密码掩码与保留、未来 30 天生成、4bpp 字节数与调色板、过期清理、不创建留白文件、已展示标记与手动重新选片保持未展示、AI 可用时段与手动覆盖、人物关系上下文、日志最新在前、全类型任务进度、自动调度、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **217** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
 
 ```bash
 docker rm -f inkpick-mock-vlm inkpick-mock-webdav
 docker compose down -v
-rm -rf albums/test_family albums/test_trip
+rm -rf albums/test_family albums/test_trip albums/test_dedupe
 sed -i '/^INKPICK_FACE_MOCK=1$/d' .env   # 或者手工删除/设回 0
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
@@ -556,6 +567,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 - 目前电子相框固定为 Waveshare 7.3 英寸 6 色 480×800 / E6 4bpp；其他尺寸或九色 Spectra 6 面板需要新增调色板与像素打包。
 - 已展示照片去重已按“未展示优先，耗尽后回退已展示”实现；如需允许重复使用，可在后续版本增加“手动重新选片也标记已展示”等开关。
+- 连拍/完全重复去重目前是自动分组与自动选代表；尚未提供解除连拍组、手动指定某张组员作为相框候选的界面按钮。
 - ESP32 端如何读取坚果云 WebDAV、何时取文件由使用者固件决定；InkPick 只负责生成并维护日期 `.bin` 文件，不创建或检查留白文件。
 - 当前导航分为“照片与人物 / AI 分析 / 输出 / 系统”四组。
 
