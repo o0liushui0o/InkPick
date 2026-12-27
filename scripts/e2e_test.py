@@ -376,6 +376,9 @@ def main() -> None:
     ok(photo_count == 5, f"5 photos before face tests (got {photo_count})")
     code, d = api("/api/settings/face", "PUT", {
         "enabled": True, "require_before_analysis": False, "resource_guard_enabled": False,
+        # Keep the manual aggregation assertions deterministic; auto aggregation
+        # is covered separately.
+        "auto_cluster": False,
     })
     ok(code == 200 and d["settings"]["enabled"] is True, "enable face recognition")
     code, d = api("/api/settings/face", "PUT", {"download_proxy": "127.0.0.1:7890"})
@@ -441,9 +444,9 @@ def main() -> None:
     if len(persons) < 3:
         raise AssertionError("need 3 persons for face tests")
     p1, p2, p3 = persons[0], persons[1], persons[2]
-    code, d = api(f"/api/persons/{p1['id']}", "PATCH", {"name": "测试宝宝", "tags": ["宝宝", "女儿"]})
+    code, d = api(f"/api/persons/{p1['id']}", "PATCH", {"name": "测试宝宝", "tags": ["宝宝", "女儿", "家人"]})
     ok(
-        code == 200 and d["person"]["name"] == "测试宝宝" and d["person"]["tags"] == ["宝宝", "女儿"],
+        code == 200 and d["person"]["name"] == "测试宝宝" and d["person"]["tags"] == ["宝宝", "女儿", "家人"],
         "person name & tags saved",
     )
     code, d = api("/api/person-relations", "POST", {
@@ -472,6 +475,20 @@ def main() -> None:
     ok(d.get("affected") == 1, "unassign one face")
     _, d = api("/api/faces/rematch", "POST", {})
     ok(d.get("matched", 0) >= 1, "rematch re-assigns unassigned face")
+    code, d = api(f"/api/albums/{album_ids['test_family']}/face", "POST", {})
+    ok(code == 200 and d.get("queued") == 0, "album face action finds no unfinished faces")
+    _, tp = api(f"/api/photos?album_id={album_ids['test_trip']}&page_size=10")
+    trip_photo = next((p for p in tp["items"] if p.get("face_status") == "done"), None)
+    ok(trip_photo is not None, "find a face-recognized trip photo for memory cap test")
+    code, d = api(f"/api/photos/{trip_photo['id']}/analyze", "POST", {})
+    ok(code == 200 and "job_id" in d, "enqueue reanalysis for memory cap test")
+    cap_job, _ = wait_job(int(d["job_id"]), timeout=120)
+    ok(cap_job.get("status") == "completed", "memory cap reanalysis completed")
+    _, capped_photo = api(f"/api/photos/{trip_photo['id']}")
+    ok(
+        float(capped_photo["photo"].get("memory_score") or 0) <= 55.0,
+        "faces without 家人/亲属 tags are capped at 55",
+    )
     _, ov = api("/api/overview")
     ok(ov["counts"].get("persons") == 2 and ov["counts"].get("faces") == 8, "overview face counts")
     _, pg = api("/api/photos?face_status=done&page_size=50")

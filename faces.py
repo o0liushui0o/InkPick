@@ -1190,7 +1190,7 @@ def list_persons(search: str = "", limit: int = 500) -> list[dict]:
         if search:
             sql += " WHERE COALESCE(p.name,'') ILIKE %s OR p.tags::text ILIKE %s"
             params.extend([f"%{search}%", f"%{search}%"])
-        sql += " ORDER BY COALESCE(p.name,'') = '', p.id LIMIT %s"
+        sql += " ORDER BY face_count DESC, COALESCE(p.name,'') = '', p.id LIMIT %s"
         params.append(max(1, min(2000, int(limit))))
         cur.execute(sql, params)
         rows = [dict(r) for r in cur.fetchall()]
@@ -1542,6 +1542,48 @@ def photo_face_context(photo_id: int) -> str:
     return _person_context(photo_id)
 
 
+def photo_memory_cap(photo_id: int) -> Optional[float]:
+    """Safety cap for the 'neither family nor relative' rule.
+
+    The VLM prompt is the primary implementation.  This deterministic cap keeps
+    a photo with detected faces but no exact 家人/亲属 tag from exceeding 55.
+    A person named 跃跃 keeps its special 75 floor.  The cap is only returned
+    when faces exist; landscapes/other non-people photos are unaffected.
+    """
+    try:
+        with db.conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                """
+                SELECT
+                  EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = ph.id),
+                  EXISTS (
+                    SELECT 1 FROM faces f JOIN persons p ON p.id = f.person_id
+                    WHERE f.photo_id = ph.id AND p.tags @> '["家人"]'::jsonb
+                  ),
+                  EXISTS (
+                    SELECT 1 FROM faces f JOIN persons p ON p.id = f.person_id
+                    WHERE f.photo_id = ph.id AND p.tags @> '["亲属"]'::jsonb
+                  ),
+                  EXISTS (
+                    SELECT 1 FROM faces f JOIN persons p ON p.id = f.person_id
+                    WHERE f.photo_id = ph.id AND COALESCE(p.name, '') LIKE '%%跃跃%%'
+                  )
+                FROM photos ph WHERE ph.id = %s
+                """,
+                (int(photo_id),),
+            )
+            row = cur.fetchone()
+    except Exception:
+        logger.exception("failed to compute memory cap for photo %s", photo_id)
+        return None
+    if not row or not bool(row[0]):
+        return None
+    if bool(row[1]) or bool(row[2]) or bool(row[3]):
+        return None
+    return 55.0
+
+
 def face_status_counts() -> dict:
     counts: dict = {
         "photos": 0,
@@ -1590,6 +1632,7 @@ class FaceManager:
         self._guard_reason: Optional[str] = None
         self._last_error: Optional[str] = None
         self._priority: set[int] = set()
+        self._cluster_dirty = True
         self._guard = ResourceGuard()
         self._paused_logged = False
 
@@ -1610,6 +1653,14 @@ class FaceManager:
     def prioritize(self, photo_id: int) -> None:
         with self._cond:
             self._priority.add(int(photo_id))
+            self._cond.notify_all()
+
+    def prioritize_many(self, photo_ids: list[int]) -> None:
+        ids = {int(i) for i in photo_ids}
+        if not ids:
+            return
+        with self._cond:
+            self._priority.update(ids)
             self._cond.notify_all()
 
     def _set_state(self, state: str) -> None:
@@ -1761,6 +1812,21 @@ class FaceManager:
 
                 max_attempts = max(1, int(settings.get("max_attempts") or 2))
                 if not self._has_pending(max_attempts):
+                    if bool(settings.get("auto_cluster", True)) and self._cluster_dirty:
+                        self._cluster_dirty = False
+                        self._set_state("processing")
+                        self._current = None
+                        try:
+                            cluster_unassigned(
+                                float(settings.get("cluster_threshold") or 0.38),
+                                float(settings.get("match_threshold") or 0.42),
+                            )
+                        except Exception:
+                            logger.exception("自动聚合未分组人脸失败")
+                        finally:
+                            self._set_state("idle")
+                        self._idle_wait(0.5)
+                        continue
                     self._set_state("idle")
                     self._current = None
                     self._set_guard(None)
@@ -1798,6 +1864,8 @@ class FaceManager:
                         raise FileNotFoundError(f"文件不存在：{path}")
                     detected = engine.recognize(path, settings)
                     assigned = _assign_new_faces(int(photo["id"]), detected, settings)
+                    if len(detected) > assigned:
+                        self._cluster_dirty = True
                     _mark_face_done(int(photo["id"]), len(detected))
                     logger.info(
                         "[%s] 人脸识别完成：%s 张脸，自动匹配到人物 %s 张",

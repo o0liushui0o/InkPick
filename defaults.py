@@ -64,6 +64,8 @@ DEFAULT_SETTINGS: dict = {
         "download_proxy": "",
         "match_threshold": 0.42,
         "cluster_threshold": 0.38,
+        "auto_cluster": True,
+        "small_group_size": 3,
         "det_size": 640,
         "det_score_threshold": 0.5,
         "min_face_size_px": 32,
@@ -130,6 +132,7 @@ NUMERIC_BOUNDS = {
     # 人脸识别
     "match_threshold": (0.1, 0.95),
     "cluster_threshold": (0.1, 0.95),
+    "small_group_size": (1, 100),
     "det_size": (320, 1280),
     "det_score_threshold": (0.1, 0.95),
     "min_face_size_px": (8, 512),

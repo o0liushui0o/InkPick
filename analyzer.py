@@ -1062,6 +1062,7 @@ def _to_float(v) -> Optional[float]:
 
 def analyze_photo(path: Path, settings: dict, channels: list[dict],
                   log: Optional[Callable[[str], None]] = None, face_context: str = "",
+                  score_cap: Optional[float] = None,
                   allow_outside_window: bool = False) -> dict:
     """Full analysis for one photo: scoring VLM + optional side caption VLM + EXIF/city."""
     started = time.perf_counter()
@@ -1145,6 +1146,9 @@ def analyze_photo(path: Path, settings: dict, channels: list[dict],
         )
     else:
         exif_city = ""
+
+    if score_cap is not None:
+        memory_score = min(memory_score, float(score_cap))
 
     channel_name = channel.get("name") or channel.get("model_name") or ""
     record = {

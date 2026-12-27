@@ -903,9 +903,49 @@ def api_albums_analyze(aid: int):
     return jsonify(job_id=job_id)
 
 
+@app.post("/api/albums/<int:aid>/face")
+def api_albums_face(aid: int):
+    """Prioritize face recognition for scanned but unfinished photos in an album."""
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute("SELECT id FROM albums WHERE id = %s", (aid,))
+        if not cur.fetchone():
+            return _bad("相册不存在", 404)
+    face_settings = db.get_settings().get("face") or {}
+    if not face_settings.get("enabled"):
+        return _bad("请先在“打分与文案 → 本地人脸识别”开启人脸识别", 409)
+    with db.conn() as c:
+        cur = c.cursor()
+        cur.execute(
+            "SELECT id FROM photos WHERE album_id = %s AND duplicate_of IS NULL "
+            "AND face_status IN ('pending', 'failed') ORDER BY id",
+            (aid,),
+        )
+        ids = [int(r[0]) for r in cur.fetchall()]
+        if ids:
+            cur.execute(
+                "UPDATE photos SET face_status='pending', face_attempts=0, face_error=NULL, updated_at=now() "
+                "WHERE id = ANY(%s) AND face_status='failed'",
+                (ids,),
+            )
+    faces.manager.prioritize_many(ids)
+    return jsonify(queued=len(ids))
+
+
 # ---------------------------------------------------------------------------
 # 任务
 # ---------------------------------------------------------------------------
+
+
+def _assign_queue_positions(rows: list[dict]) -> list[dict]:
+    active = sorted(
+        (r for r in rows if r.get("status") in ("queued", "running")),
+        key=lambda r: int(r["id"]),
+    )
+    positions = {int(r["id"]): i + 1 for i, r in enumerate(active)}
+    for row in rows:
+        row["queue_position"] = positions.get(int(row["id"]))
+    return rows
 
 
 @app.get("/api/jobs")
@@ -914,7 +954,7 @@ def api_jobs_list():
         cur = c.cursor(cursor_factory=RealDictCursor)
         cur.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 100")
         rows = [dict(r) for r in cur.fetchall()]
-    return jsonify(jobs=rows)
+    return jsonify(jobs=_assign_queue_positions(rows))
 
 
 @app.post("/api/jobs")
@@ -1752,6 +1792,7 @@ def api_overview():
             last_analyzed = cur.fetchone()["last"]
             cur.execute("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY id ASC")
             active_jobs = [dict(r) for r in cur.fetchall()]
+            active_jobs = _assign_queue_positions(active_jobs)
             cur.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 8")
             recent_jobs = [dict(r) for r in cur.fetchall()]
     except Exception as exc:

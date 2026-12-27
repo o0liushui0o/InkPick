@@ -298,7 +298,7 @@ function jobCardHtml(j, showCancel = true) {
   const canCancel = ['queued', 'running'].includes(j.status) && showCancel && !j.cancel_requested;
   return `<div class="job-card" data-job-id="${j.id}">
     <div class="job-head">
-      <div class="job-title">${esc(JOB_LABELS[j.kind] || j.kind)} <span class="muted small">#${j.id}</span> ${jobStatusBadge(j.status)}</div>
+      <div class="job-title">${esc(JOB_LABELS[j.kind] || j.kind)} ${j.queue_position ? `<span class="muted small">任务 ${j.queue_position}</span>` : ''} ${jobStatusBadge(j.status)}</div>
       <div class="job-actions">
         <button class="btn small" data-action="job-logs" data-id="${j.id}">日志</button>
         ${canCancel ? `<button class="btn small danger" data-action="job-cancel" data-id="${j.id}">取消</button>` : ''}
@@ -316,7 +316,8 @@ function jobCardHtml(j, showCancel = true) {
 }
 
 function renderJobsLive(jobs) {
-  const active = (jobs || []).filter((j) => ['queued', 'running'].includes(j.status));
+  const active = (jobs || []).filter((j) => ['queued', 'running'].includes(j.status))
+    .sort((a, b) => Number(a.queue_position || 9999) - Number(b.queue_position || 9999));
   if (!active.length) return '<div class="empty">当前没有排队或运行中的任务</div>';
   return active.map((j) => jobCardHtml(j)).join('');
 }
@@ -386,7 +387,8 @@ function renderFrameTask(frame) {
 }
 
 function renderAllTasks(jobs, face, frame) {
-  const active = (jobs || []).filter((j) => ['queued', 'running'].includes(j.status));
+  const active = (jobs || []).filter((j) => ['queued', 'running'].includes(j.status))
+    .sort((a, b) => Number(a.queue_position || 9999) - Number(b.queue_position || 9999));
   const parts = [];
   parts.push(renderFaceTask(face));
   parts.push(renderFrameTask(frame));
@@ -398,9 +400,8 @@ function renderAllTasks(jobs, face, frame) {
 function jobsTableHtml(jobs) {
   if (!jobs || !jobs.length) return '<div class="empty">暂无任务记录</div>';
   return `<div class="table-wrap"><table class="table">
-    <thead><tr><th>#</th><th>类型</th><th>状态</th><th>进度</th><th>结果</th><th>开始</th><th>结束</th><th>操作</th></tr></thead>
+    <thead><tr><th>类型</th><th>状态</th><th>进度</th><th>结果</th><th>开始</th><th>结束</th><th>操作</th></tr></thead>
     <tbody>${jobs.map((j) => `<tr>
-      <td>${j.id}</td>
       <td>${esc(JOB_LABELS[j.kind] || j.kind)}</td>
       <td>${jobStatusBadge(j.status)}</td>
       <td>${j.processed || 0}/${j.total || 0}</td>
@@ -449,7 +450,7 @@ async function startJob(kind, albumIds = [], options = {}) {
   if (!decision.proceed) return null;
   if (decision.allow) options.allow_outside_window = true;
   const r = await api('/api/jobs', { method: 'POST', body: { kind, album_ids: albumIds, options } });
-  toast(`任务 #${r.job_id} 已加入队列`);
+  toast('分析任务已加入队列');
   return r.job_id;
 }
 
@@ -459,7 +460,7 @@ function afterJobStarted() {
 }
 
 function jobLogsModal(jobId) {
-  openModal(`任务 #${jobId} 日志`, '<div class="loading">读取日志…</div>', {
+  openModal('分析任务日志', '<div class="loading">读取日志…</div>', {
     size: 'wide',
     onMount: (overlay) => {
       const body = overlay.querySelector('.modal-body');
@@ -495,7 +496,7 @@ actions['job-logs'] = (el) => jobLogsModal(Number(el.dataset.id));
 
 actions['job-cancel'] = async (el) => {
   const id = Number(el.dataset.id);
-  const ok = await confirmDialog(`确定取消任务 #${id}？正在处理中的照片会完成后停止。`, { title: '取消任务', okText: '取消任务', danger: true });
+  const ok = await confirmDialog('确定取消这个分析任务？正在处理中的照片会完成后停止。', { title: '取消任务', okText: '取消任务', danger: true });
   if (!ok) return;
   try {
     await api(`/api/jobs/${id}/cancel`, { method: 'POST' });
@@ -675,6 +676,7 @@ function albumRowHtml(a) {
     <div class="album-actions">
       <button class="btn small" data-action="album-toggle" data-id="${a.id}" data-enabled="${a.enabled ? 0 : 1}">${a.enabled ? '停用' : '启用'}</button>
       <button class="btn small" data-action="album-scan" data-id="${a.id}">扫描</button>
+      <button class="btn small" data-action="album-face" data-id="${a.id}" title="只处理已扫描照片；新增照片请先扫描">人脸识别</button>
       <button class="btn small primary" data-action="album-analyze" data-id="${a.id}" data-mode="pending">分析未分析</button>
       <button class="btn small" data-action="album-analyze" data-id="${a.id}" data-mode="full">全量重分析</button>
       <button class="btn small" data-action="album-edit" data-id="${a.id}">编辑</button>
@@ -708,6 +710,21 @@ actions['album-toggle'] = async (el) => {
   } catch (e) { toast(e.message, 'err'); }
 };
 
+actions['album-face'] = async (el) => {
+  el.disabled = true;
+  const original = el.textContent;
+  el.textContent = '人脸排队中…';
+  try {
+    const d = await api(`/api/albums/${el.dataset.id}/face`, { method: 'POST', body: {} });
+    toast(d.queued ? `已优先加入人脸识别 ${d.queued} 张；新增照片请先扫描` : '本相册没有待识别的人脸照片（新增照片请先扫描）');
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    el.disabled = false;
+    el.textContent = original;
+  }
+};
+
 actions['album-scan'] = async (el) => {
   el.disabled = true;
   el.textContent = '扫描中…';
@@ -736,7 +753,7 @@ actions['album-analyze'] = async (el) => {
     const decision = await aiWindowDecision();
     if (!decision.proceed) return;
     const d = await api(`/api/albums/${id}/analyze`, { method: 'POST', body: { mode, allow_outside_window: decision.allow } });
-    toast(`任务 #${d.job_id} 已加入队列`);
+    toast('分析任务已加入队列');
     afterJobStarted();
   } catch (e) { toast(e.message, 'err'); }
 };
@@ -1035,7 +1052,7 @@ const SETTING_SPECS = {
   scan: { extensions: 'list', skip_screenshots: 'bool', recursive: 'bool', exclude_patterns: 'list', cleanup_deleted: 'bool' },
   face: {
     enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', download_accelerator_url: 'text', download_proxy: 'text', match_threshold: 'number',
-    cluster_threshold: 'number', det_size: 'number', det_score_threshold: 'number', min_face_size_px: 'number',
+    cluster_threshold: 'number', auto_cluster: 'bool', small_group_size: 'number', det_size: 'number', det_score_threshold: 'number', min_face_size_px: 'number',
     max_faces_per_photo: 'number', image_max_edge: 'number', threads: 'number', max_attempts: 'number',
     resource_guard_enabled: 'bool', guard_resume_seconds: 'number', cpu_threshold_percent: 'number',
     memory_threshold_percent: 'number', min_free_memory_mb: 'number',
@@ -1331,9 +1348,11 @@ async function renderPrompts() {
         <form id="form-face" class="settings-grid">
           <label class="check"><input type="checkbox" name="enabled" ${face.enabled ? 'checked' : ''}> 启用人脸识别（后台自动识别未处理照片）</label>
           <label class="check"><input type="checkbox" name="require_before_analysis" ${face.require_before_analysis ? 'checked' : ''}> 仅对已人脸识别的照片打分（未识别会等待）</label>
+          <label class="check"><input type="checkbox" name="auto_cluster" ${face.auto_cluster ? 'checked' : ''}> 自动聚合未分组人脸（新建未命名人物）</label>
           <label>模型包<select name="model_pack">${facePackOptions}</select></label>
           <label>人物匹配阈值（0.1-0.95，越低越宽松）<input type="number" name="match_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.match_threshold)}"></label>
           <label>自动聚合阈值（0.1-0.95）<input type="number" name="cluster_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.cluster_threshold)}"></label>
+          <label>小脸组阈值（少于 N 张人脸的未命名人物折叠）<input type="number" name="small_group_size" min="1" max="100" step="1" value="${esc(face.small_group_size)}"></label>
           <label class="span-2">模型下载加速地址（默认 HF 镜像，可修改；留空=GitHub 官方）<input name="download_accelerator_url" value="${esc(face.download_accelerator_url || '')}" placeholder="https://hf-mirror.com"></label>
           <label>模型下载代理（可选）<input name="download_proxy" value="${esc(face.download_proxy || '')}" placeholder="http://host.docker.internal:7890"></label>
           <div class="span-3 small muted">默认使用 <code>https://hf-mirror.com</code> 下载识别所需的检测+识别模型，也可以改成其他 Hugging Face 兼容镜像；留空则下载 GitHub 官方 zip。代理和加速地址可同时使用；代理只影响模型下载，不会改变 AI 接口请求。Docker 容器访问宿主机代理通常填 <code>http://host.docker.internal:7890</code>。</div>
@@ -1496,7 +1515,7 @@ async function renderTasks() {
             <div class="form-actions"><button class="btn primary" type="submit">加入分析队列</button></div>
           </div>
         </form>
-        <div class="hint">任务按队列顺序执行，同一时间只运行一个任务；开始时会自动扫描相册目录，同步新增、变更、删除的照片记录。</div>
+        <div class="hint">照片分析任务按队列顺序执行，只有分析任务使用队列序号（任务 1、2、3……，前面的完成后自动补位）；人脸识别和电子相框选片是独立后台任务，可与分析同时进行。分析开始时会自动扫描相册目录，同步新增、变更、删除的照片记录。</div>
       </div>
 
       <div class="card">
@@ -1853,7 +1872,7 @@ async function openPhotoModal(id) {
           const decision = await aiWindowDecision();
           if (!decision.proceed) return;
           const r = await api(`/api/photos/${id}/analyze`, { method: 'POST', body: { allow_outside_window: decision.allow } });
-          toast(`任务 #${r.job_id} 已加入队列`);
+          toast('分析任务已加入队列');
           closeModal();
         } catch (e) { toast(e.message, 'err'); }
       });
@@ -1915,7 +1934,7 @@ async function renderFaces(silent = false) {
   try {
     const [fsd, pd, ufd] = await Promise.all([
       api('/api/faces/status'),
-      api('/api/persons'),
+      api('/api/persons?limit=1000'),
       api('/api/faces?limit=120'),
     ]);
     state.faceStatus = fsd.face || {};
@@ -1927,6 +1946,13 @@ async function renderFaces(silent = false) {
     const c = f.counts || {};
     const fs = state.faceSettings;
     const enabled = !!fs.enabled;
+    const smallGroupSize = Math.max(1, Number(fs.small_group_size || 3));
+    const byFaceCount = (a, b) => Number(b.face_count || 0) - Number(a.face_count || 0) || Number(a.id) - Number(b.id);
+    const namedPersons = state.persons.filter((p) => String(p.name || '').trim()).sort(byFaceCount);
+    const unnamedPersons = state.persons.filter((p) => !String(p.name || '').trim()).sort(byFaceCount);
+    const largeUnnamed = unnamedPersons.filter((p) => Number(p.face_count || 0) >= smallGroupSize);
+    const smallUnnamed = unnamedPersons.filter((p) => Number(p.face_count || 0) < smallGroupSize);
+    const smallFaces = smallUnnamed.reduce((sum, p) => sum + Number(p.face_count || 0), 0);
     const stateMap = {
       disabled: '未启用', idle: '空闲', loading: '下载/加载模型…', processing: '识别中',
       paused: '已暂停（资源保护）', error: '出错',
@@ -1964,9 +1990,20 @@ async function renderFaces(silent = false) {
       </div>
       <div class="face-layout">
         <div class="card">
-          <div class="card-head"><h3>人物 <span class="muted small">${state.persons.length}</span></h3></div>
-          <div class="face-actions"><span class="face-mini-hint">点击人物查看/编辑姓名、标签、关系和人脸；“自动聚合”会为未分组人脸创建新人物。</span></div>
-          ${state.persons.length ? `<div class="person-grid">${state.persons.map(personCardHtml).join('')}</div>` : '<div class="empty">还没有人物。识别出人脸后，点击“自动聚合”把未分组人脸聚成人物，再点人物起名。</div>'}
+          <div class="card-head"><h3>人物 <span class="muted small">${namedPersons.length} 已命名 · ${unnamedPersons.length} 未命名</span></h3></div>
+          <div class="face-actions"><span class="face-mini-hint">点击人物查看/编辑姓名、标签、关系和人脸；未命名人物按人脸数从多到少排列；“自动聚合”会匹配或新建未命名人物。</span></div>
+          ${namedPersons.length ? `<div class="person-grid">${namedPersons.map(personCardHtml).join('')}</div>` : '<div class="empty">还没有已命名人物。展开未命名人物，补充姓名或标签。</div>'}
+          ${largeUnnamed.length ? `
+            <div style="margin-top:16px">
+              <div class="card-head"><h3>未命名人物 <span class="muted small">${largeUnnamed.length}</span></h3></div>
+              <div class="person-grid">${largeUnnamed.map(personCardHtml).join('')}</div>
+            </div>` : ''}
+          ${smallUnnamed.length ? `
+            <details class="small-face-group" style="margin-top:16px">
+              <summary><b>人脸少于 ${smallGroupSize} 张</b> <span class="muted small">${smallUnnamed.length} 个未命名人物 · ${smallFaces} 张人脸 · 已自动聚合，展开后可命名/合并</span></summary>
+              <div class="person-grid" style="margin-top:10px">${smallUnnamed.map(personCardHtml).join('')}</div>
+            </details>` : ''}
+          ${!namedPersons.length && !unnamedPersons.length ? '<div class="empty">还没有人物。识别出人脸后，后台会自动聚合未分组人脸；也可以手动点击“自动聚合”。</div>' : ''}
         </div>
         <div class="card">
           <div class="card-head"><h3>未分组人脸 <span class="muted small">${state.unassignedTotal}</span></h3></div>

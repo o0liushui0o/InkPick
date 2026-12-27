@@ -86,9 +86,10 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
             if face_state == "disabled":
                 log("人脸识别未启用，跳过等待直接分析")
         face_context = faces.photo_face_context(photo_id) if face_enabled else ""
+        score_cap = faces.photo_memory_cap(photo_id)
         rec = analyzer.analyze_photo(
             path, settings, channels, log=log, face_context=face_context,
-            allow_outside_window=allow_outside_window,
+            score_cap=score_cap, allow_outside_window=allow_outside_window,
         )
         with db.conn() as c:
             cur = c.cursor()
