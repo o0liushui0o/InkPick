@@ -1053,7 +1053,7 @@ const SETTING_SPECS = {
   face: {
     enabled: 'bool', require_before_analysis: 'bool', model_pack: 'text', download_accelerator_url: 'text', download_proxy: 'text', match_threshold: 'number',
     cluster_threshold: 'number', auto_cluster: 'bool', small_group_size: 'number', det_size: 'number', det_score_threshold: 'number', min_face_size_px: 'number',
-    max_faces_per_photo: 'number', image_max_edge: 'number', threads: 'number', max_attempts: 'number',
+    max_faces_per_photo: 'number', image_max_edge: 'number', threads: 'number', idle_unload_seconds: 'number', max_attempts: 'number',
     resource_guard_enabled: 'bool', guard_resume_seconds: 'number', cpu_threshold_percent: 'number',
     memory_threshold_percent: 'number', min_free_memory_mb: 'number',
   },
@@ -1353,10 +1353,13 @@ async function renderPrompts() {
           <label>人物匹配阈值（0.1-0.95，越低越宽松）<input type="number" name="match_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.match_threshold)}"></label>
           <label>自动聚合阈值（0.1-0.95）<input type="number" name="cluster_threshold" min="0.1" max="0.95" step="0.01" value="${esc(face.cluster_threshold)}"></label>
           <label>小脸组阈值（少于 N 张人脸的未命名人物折叠）<input type="number" name="small_group_size" min="1" max="100" step="1" value="${esc(face.small_group_size)}"></label>
+          <label>推理线程数（1-16，建议 2-4 或可用 CPU 核数）<input type="number" name="threads" min="1" max="16" step="1" value="${esc(face.threads)}"></label>
+          <label>无任务时释放模型（秒，0=不释放；默认 300）<input type="number" name="idle_unload_seconds" min="0" max="86400" step="30" value="${esc(face.idle_unload_seconds)}"></label>
           <label class="span-2">模型下载加速地址（默认 HF 镜像，可修改；留空=GitHub 官方）<input name="download_accelerator_url" value="${esc(face.download_accelerator_url || '')}" placeholder="https://hf-mirror.com"></label>
           <label>模型下载代理（可选）<input name="download_proxy" value="${esc(face.download_proxy || '')}" placeholder="http://host.docker.internal:7890"></label>
           <div class="span-3 small muted">默认使用 <code>https://hf-mirror.com</code> 下载识别所需的检测+识别模型，也可以改成其他 Hugging Face 兼容镜像；留空则下载 GitHub 官方 zip。代理和加速地址可同时使用；代理只影响模型下载，不会改变 AI 接口请求。Docker 容器访问宿主机代理通常填 <code>http://host.docker.internal:7890</code>。</div>
           <div class="span-3 small muted">${esc(facePackNotes)}</div>
+          <div class="span-3 small muted">线程数越大识别越快，但会占用更多 CPU；建议设为 2-4 或等于容器可用 CPU 核数。空闲释放设为 0 可一直保留模型；默认无待处理照片 300 秒后释放，下次有新照片会自动重新加载。</div>
           <details class="span-3">
             <summary>高级识别参数（一般不用改）</summary>
             <div class="settings-grid" style="margin-top:10px">
@@ -1365,7 +1368,6 @@ async function renderPrompts() {
               <label>最小人脸边长（像素）<input type="number" name="min_face_size_px" min="8" max="512" value="${esc(face.min_face_size_px)}"></label>
               <label>每张照片最多人脸数<input type="number" name="max_faces_per_photo" min="1" max="100" value="${esc(face.max_faces_per_photo)}"></label>
               <label>识别前缩放长边（0=不缩放）<input type="number" name="image_max_edge" min="0" max="20000" value="${esc(face.image_max_edge)}"></label>
-              <label>推理线程数（1-4）<input type="number" name="threads" min="1" max="4" value="${esc(face.threads)}"></label>
               <label>失败照片最多尝试次数<input type="number" name="max_attempts" min="1" max="20" value="${esc(face.max_attempts)}"></label>
             </div>
           </details>
@@ -1971,7 +1973,7 @@ async function renderFaces(silent = false) {
         ${enabled && f.state === 'error' ? `<div class="alert err">人脸模型/任务出错：${esc(f.last_error || '未知错误')}</div>` : ''}
         ${f.current_photo
           ? `<div class="hint">当前处理：${esc(f.current_photo.filename || ('#' + f.current_photo.id))} · 状态：${esc(stateLabel)}</div>`
-          : `<div class="hint">后台状态：${esc(stateLabel)}${f.engine_loaded ? ' · 模型已加载' : ''}${f.engine === 'mock' ? ' · 测试引擎' : ''}</div>`}
+          : `<div class="hint">后台状态：${esc(stateLabel)}${f.engine_loaded ? ' · 模型已加载' : (enabled ? ' · 模型未加载（有任务时自动加载）' : '')}${f.engine === 'mock' ? ' · 测试引擎' : ''}</div>`}
         <div class="progress"><div class="progress-bar" style="width:${progressPct}%"></div></div>
         <div class="face-stats">
           <div class="face-stat"><div class="k">照片</div><div class="v">${c.photos || 0}</div></div>

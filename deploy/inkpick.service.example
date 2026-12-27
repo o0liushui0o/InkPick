@@ -1,0 +1,21 @@
+[Unit]
+Description=InkPick (Docker Compose)
+Documentation=https://github.com/o0liushui0o/InkPick
+Requires=docker.service
+After=docker.service network-online.target local-fs.target
+Wants=network-online.target
+# If the album bind mounts are on separate/network filesystems, uncomment and
+# adjust these paths so systemd waits for those mounts before starting Compose.
+# RequiresMountsFor=/tmp/zfsv3/sata11/15589666991/data/流水/diting相册备份 /zspace/extdev/10.25.67.230@19798/阿里云盘Open/李惠聪相册备份
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/inkpick
+ExecStartPre=/usr/bin/docker compose config -q
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose stop
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1628,6 +1628,7 @@ class FaceManager:
         self._state = "disabled"
         self._engine = None
         self._engine_sig = None
+        self._last_work_at = time.monotonic()
         self._current: Optional[dict] = None
         self._guard_reason: Optional[str] = None
         self._last_error: Optional[str] = None
@@ -1768,6 +1769,15 @@ class FaceManager:
             self._engine_sig = None
         if had:
             gc.collect()
+            # ONNX Runtime / InsightFace can leave freed arena pages mapped.
+            # Return reclaimable glibc heap pages to the OS on Linux containers.
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL("libc.so.6")
+                libc.malloc_trim(0)
+            except Exception:
+                pass
 
     def _loop(self) -> None:
         while True:
@@ -1784,6 +1794,7 @@ class FaceManager:
                     if had_engine or self._state not in ("disabled",):
                         self._drop_engine()
                         logger.info("人脸识别已关闭")
+                    engine = None
                     self._set_state("disabled")
                     self._set_guard(None)
                     self._set_error(None)
@@ -1794,21 +1805,9 @@ class FaceManager:
 
                 sig = self._engine_signature(settings)
                 engine = self._engine
-                if engine is None or sig != self._engine_sig:
+                if engine is not None and sig != self._engine_sig:
                     self._drop_engine()
-                    self._set_state("loading")
-                    self._set_error(None)
-                    logger.info(
-                        "加载人脸模型：pack=%s det_size=%s threads=%s（首次启用需要下载模型）",
-                        sig[0], sig[1], sig[3],
-                    )
-                    engine = self._make_engine(settings)
-                    engine.load()
-                    with self._cond:
-                        self._engine = engine
-                        self._engine_sig = sig
-                    logger.info("人脸模型加载完成：%s", sig[0])
-                    self._set_state("idle")
+                    engine = None
 
                 max_attempts = max(1, int(settings.get("max_attempts") or 2))
                 if not self._has_pending(max_attempts):
@@ -1824,15 +1823,44 @@ class FaceManager:
                         except Exception:
                             logger.exception("自动聚合未分组人脸失败")
                         finally:
+                            self._last_work_at = time.monotonic()
                             self._set_state("idle")
                         self._idle_wait(0.5)
                         continue
+                    idle_seconds = float(settings.get("idle_unload_seconds") or 0)
+                    if (
+                        self._engine is not None
+                        and idle_seconds > 0
+                        and time.monotonic() - self._last_work_at >= idle_seconds
+                    ):
+                        self._drop_engine()
+                        engine = None
+                        logger.info("人脸识别已空闲 %.0f 秒，释放模型内存", idle_seconds)
                     self._set_state("idle")
                     self._current = None
                     self._set_guard(None)
                     self._paused_logged = False
                     self._idle_wait(2.0)
                     continue
+
+                # Only load the model when there is actual face work, and reload
+                # when the user changes the model/thread settings.
+                if engine is None or sig != self._engine_sig:
+                    self._drop_engine()
+                    engine = None
+                    self._set_state("loading")
+                    self._set_error(None)
+                    logger.info(
+                        "加载人脸模型：pack=%s det_size=%s threads=%s（首次启用需要下载模型）",
+                        sig[0], sig[1], sig[3],
+                    )
+                    engine = self._make_engine(settings)
+                    engine.load()
+                    with self._cond:
+                        self._engine = engine
+                        self._engine_sig = sig
+                    logger.info("人脸模型加载完成：%s", sig[0])
+                    self._set_state("idle")
 
                 guard_reason = self._guard.violation(settings)
                 if guard_reason:
@@ -1858,6 +1886,7 @@ class FaceManager:
                     continue
                 self._current = {"id": int(photo["id"]), "filename": photo.get("filename")}
                 self._set_state("processing")
+                self._last_work_at = time.monotonic()
                 try:
                     path = Path(str(photo["path"]))
                     if not path.exists():
@@ -1879,6 +1908,7 @@ class FaceManager:
                     with self._cond:
                         self._priority.discard(int(photo["id"]))
                 finally:
+                    self._last_work_at = time.monotonic()
                     self._current = None
                     self._set_state("idle")
             except Exception as exc:

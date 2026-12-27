@@ -371,6 +371,12 @@ def main() -> None:
     # 15. face recognition (requires INKPICK_FACE_MOCK=1)
     code, sysd = api("/api/system")
     ok(code == 200 and sysd.get("face_mock") is True, "face mock engine enabled for tests")
+    _, sd0 = api("/api/settings")
+    face_defaults = (sd0.get("settings") or {}).get("face") or {}
+    ok(
+        face_defaults.get("threads") == 2 and face_defaults.get("idle_unload_seconds") == 300,
+        "face defaults: 2 threads, 300s idle unload",
+    )
     _, ov0 = api("/api/overview")
     photo_count = int(ov0["counts"].get("photos") or 0)
     ok(photo_count == 5, f"5 photos before face tests (got {photo_count})")
@@ -381,6 +387,12 @@ def main() -> None:
         "auto_cluster": False,
     })
     ok(code == 200 and d["settings"]["enabled"] is True, "enable face recognition")
+    code, d = api("/api/settings/face", "PUT", {"threads": 4})
+    ok(code == 200 and d["settings"]["threads"] == 4, "face inference threads are configurable")
+    code, d = api("/api/settings/face", "PUT", {"threads": 17})
+    ok(code == 400, "face inference thread limit rejected")
+    code, d = api("/api/settings/face", "PUT", {"threads": 2})
+    ok(code == 200 and d["settings"]["threads"] == 2, "face inference threads restored")
     code, d = api("/api/settings/face", "PUT", {"download_proxy": "127.0.0.1:7890"})
     ok(
         code == 200 and d["settings"].get("download_proxy") == "http://127.0.0.1:7890",
@@ -535,6 +547,23 @@ def main() -> None:
     ok(ph["photo"].get("face_status") == "done", "face status done before scoring")
     ok("已收到人脸上下文" in (ph["photo"].get("reason") or ""), "scoring received recognized face names/tags")
     ok("已收到人物关系" in (ph["photo"].get("reason") or ""), "scoring received person relationships")
+    api("/api/settings/face", "PUT", {"idle_unload_seconds": 2})
+    idle_released = False
+    deadline2 = time.time() + 20
+    while time.time() < deadline2:
+        _, st = api("/api/faces/status")
+        if st["face"].get("state") == "idle" and st["face"].get("engine_loaded") is False:
+            idle_released = True
+            break
+        time.sleep(1)
+    ok(idle_released, "idle face model released after timeout")
+    time.sleep(3)
+    _, st = api("/api/faces/status")
+    ok(
+        st["face"].get("state") == "idle" and st["face"].get("engine_loaded") is False,
+        "idle face model stays released until new work",
+    )
+    api("/api/settings/face", "PUT", {"idle_unload_seconds": 300})
     # 恢复人脸设置，避免影响后续数据库断连测试
     api("/api/settings/face", "PUT", {
         "enabled": False, "require_before_analysis": False,

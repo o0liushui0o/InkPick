@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.8.1] - 2026-12-27
+
+### Added
+
+- **人脸推理线程数**：`face.threads` 现在直接显示在人脸设置主界面，可选 1-16，默认 2（原来藏在高级参数且默认 1、上限 4）。修改后会触发模型按新参数重载。已有实例若之前保存过 `threads=1`，仍保留 1，需要在界面手动改成 2-4。
+- **无任务释放模型**：新增 `face.idle_unload_seconds`（默认 300，0=不释放）。FaceManager 在无待处理人脸且空闲超过阈值后销毁 InsightFace/ONNX 模型、执行 Python GC 和 glibc `malloc_trim`；下一次有待识别照片时自动重新加载。无人脸任务时也不会在启动阶段提前加载模型。
+- **Linux 开机自启动文档**：新增 `deploy/inkpick.service.example` 和 `deploy/README.md`，提供 systemd 服务安装方式；compose 本身已有 `restart: unless-stopped`。
+
+### Changed
+
+- FaceManager 的模型加载时机从“启用就加载”改为“有 pending 人脸任务才加载”；修改线程数、模型包、检测尺寸会重新加载。
+- 版本号升至 1.8.1。
+
+### Tests
+
+- 端到端测试增加到 **233** 项并全部通过，新增：人脸线程默认2、线程可配置/上限校验、无任务时模型释放并保持释放。
+- `inkframe_selftest.py` 仍为 35 项并全部通过。
+
 ## [1.8.0] - 2026-12-27
 
 ### Added
