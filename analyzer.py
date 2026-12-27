@@ -736,8 +736,11 @@ def photo_signature(path: Path) -> dict:
     bursts without EXIF timestamps can still be grouped.
     """
     try:
-        raw = path.read_bytes()
-        content_hash = hashlib.sha256(raw).hexdigest()
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        content_hash = digest.hexdigest()
     except OSError:
         content_hash = None
     try:
@@ -765,7 +768,16 @@ def photo_signature(path: Path) -> dict:
                     capture_ts = parsed_ts
             except Exception:
                 pass
+            # dHash and sharpness only need a roughly 1024px working copy.
+            # JPEG draft decoding avoids loading full 24MP+ images just to
+            # shrink them here (HEIC/PNG simply ignore draft()).
+            try:
+                opened.draft("RGB", (1024, 1024))
+            except Exception:
+                pass
             img = ImageOps.exif_transpose(opened)
+            if max(img.size) > 1024:
+                img.thumbnail((1024, 1024), Image.LANCZOS)
             if img.mode != "RGB":
                 img = img.convert("RGB")
             gray = img.convert("L")
@@ -778,7 +790,6 @@ def photo_signature(path: Path) -> dict:
                     bits = (bits << 1) | (1 if pixels[row + x] > pixels[row + x + 1] else 0)
             perceptual_hash = f"{bits:016x}"
             edge_source = gray.copy()
-            edge_source.thumbnail((1024, 1024), Image.LANCZOS)
             edges = edge_source.filter(ImageFilter.FIND_EDGES)
             sharpness = float(ImageStat.Stat(edges).var[0])
     except Exception:
@@ -833,98 +844,155 @@ def scan_album_files(album: dict, scan_settings: dict) -> list[dict]:
     return files
 
 
-def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -> dict:
-    """Upsert scanned files into photos table; optionally delete records for vanished files."""
+def sync_album(
+    album: dict,
+    scan_settings: dict,
+    cleanup_deleted: bool = True,
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    batch_size: int = 32,
+) -> dict:
+    """Upsert scanned files into photos table; optionally delete vanished records.
+
+    Files are processed in small committed batches so a growing album can be
+    cancelled and, crucially, newly inserted rows become visible to FaceManager
+    before the whole scan finishes.  The expensive SHA/dHash/sharpness work is
+    done outside the short database transactions.
+    """
     from psycopg2.extras import RealDictCursor
 
     files = scan_album_files(album, scan_settings)
     found = {f["path"] for f in files}
-    added = changed = 0
+    total_files = len(files)
+    added = changed = removed = 0
     changed_ids: list[int] = []
     thumb_names: list[str] = []
-    removed = 0
-    with db.conn() as c:
-        cur = c.cursor(cursor_factory=RealDictCursor)
-        for f in files:
+    cancelled = False
+    processed = 0
+    batch_size = max(1, int(batch_size or 32))
+    if progress:
+        try:
+            progress(0, total_files)
+        except Exception:
+            logger.exception("album scan progress callback failed")
+
+    for start in range(0, total_files, batch_size):
+        if cancel_check and cancel_check():
+            cancelled = True
+            break
+        chunk = files[start : start + batch_size]
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
             cur.execute(
-                "SELECT id, file_size, file_mtime, content_hash, perceptual_hash, sharpness, capture_ts "
-                "FROM photos WHERE album_id = %s AND path = %s",
-                (album["id"], f["path"]),
+                "SELECT id, path, file_size, file_mtime, content_hash, perceptual_hash, sharpness, capture_ts "
+                "FROM photos WHERE album_id = %s AND path = ANY(%s)",
+                (album["id"], [f["path"] for f in chunk]),
             )
-            row = cur.fetchone()
+            existing = {r["path"]: r for r in cur.fetchall()}
+
+        prepared = []
+        for f in chunk:
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            row = existing.get(f["path"])
             changed_file = bool(row is not None and (
                 int(row["file_size"]) != f["size"] or abs(float(row["file_mtime"]) - f["mtime"]) > 0.001
             ))
             needs_signature = row is None or changed_file or not row.get("content_hash")
             signature = photo_signature(Path(f["path"])) if needs_signature else None
-            if row is None:
-                cur.execute(
-                    "INSERT INTO photos(album_id, path, filename, file_size, file_mtime, status, "
-                    "content_hash, perceptual_hash, sharpness, capture_ts) "
-                    "VALUES (%s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s)",
-                    (
-                        album["id"], f["path"], f["filename"], f["size"], f["mtime"],
-                        (signature or {}).get("content_hash"),
-                        (signature or {}).get("perceptual_hash"),
-                        (signature or {}).get("sharpness"),
-                        (signature or {}).get("capture_ts"),
-                    ),
-                )
-                added += 1
-            elif changed_file:
-                cur.execute(
-                    "UPDATE photos SET filename=%s, file_size=%s, file_mtime=%s, status='pending', "
-                    "attempts=0, error=NULL, face_status='pending', face_attempts=0, face_error=NULL, "
-                    "face_count=0, face_recognized_at=NULL, content_hash=%s, perceptual_hash=%s, "
-                    "sharpness=%s, capture_ts=%s, updated_at=now() WHERE id=%s",
-                    (
-                        f["filename"], f["size"], f["mtime"],
-                        (signature or {}).get("content_hash"),
-                        (signature or {}).get("perceptual_hash"),
-                        (signature or {}).get("sharpness"),
-                        (signature or {}).get("capture_ts"),
-                        row["id"],
-                    ),
-                )
-                changed_ids.append(int(row["id"]))
-                changed += 1
-            elif signature is not None and (
-                row.get("perceptual_hash") != signature.get("perceptual_hash")
-                or row.get("sharpness") != signature.get("sharpness")
-                or row.get("capture_ts") != signature.get("capture_ts")
-            ):
-                cur.execute(
-                    "UPDATE photos SET content_hash=%s, perceptual_hash=%s, sharpness=%s, capture_ts=%s, "
-                    "updated_at=now() WHERE id=%s",
-                    (
-                        signature.get("content_hash"), signature.get("perceptual_hash"),
-                        signature.get("sharpness"), signature.get("capture_ts"), row["id"],
-                    ),
-                )
+            prepared.append((f, row, changed_file, signature))
+        if not prepared:
+            break
 
-        if changed_ids:
-            cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (changed_ids,))
-            thumb_names.extend([r["thumb_name"] for r in cur.fetchall() if r["thumb_name"]])
-            cur.execute("DELETE FROM faces WHERE photo_id = ANY(%s)", (changed_ids,))
+        batch_changed: list[int] = []
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
+            for f, row, changed_file, signature in prepared:
+                if row is None:
+                    cur.execute(
+                        "INSERT INTO photos(album_id, path, filename, file_size, file_mtime, status, "
+                        "content_hash, perceptual_hash, sharpness, capture_ts) "
+                        "VALUES (%s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s)",
+                        (
+                            album["id"], f["path"], f["filename"], f["size"], f["mtime"],
+                            (signature or {}).get("content_hash"),
+                            (signature or {}).get("perceptual_hash"),
+                            (signature or {}).get("sharpness"),
+                            (signature or {}).get("capture_ts"),
+                        ),
+                    )
+                    added += 1
+                elif changed_file:
+                    cur.execute(
+                        "UPDATE photos SET filename=%s, file_size=%s, file_mtime=%s, status='pending', "
+                        "attempts=0, error=NULL, face_status='pending', face_attempts=0, face_error=NULL, "
+                        "face_count=0, face_recognized_at=NULL, content_hash=%s, perceptual_hash=%s, "
+                        "sharpness=%s, capture_ts=%s, updated_at=now() WHERE id=%s",
+                        (
+                            f["filename"], f["size"], f["mtime"],
+                            (signature or {}).get("content_hash"),
+                            (signature or {}).get("perceptual_hash"),
+                            (signature or {}).get("sharpness"),
+                            (signature or {}).get("capture_ts"),
+                            row["id"],
+                        ),
+                    )
+                    batch_changed.append(int(row["id"]))
+                    changed += 1
+                elif signature is not None and (
+                    row.get("perceptual_hash") != signature.get("perceptual_hash")
+                    or row.get("sharpness") != signature.get("sharpness")
+                    or row.get("capture_ts") != signature.get("capture_ts")
+                ):
+                    cur.execute(
+                        "UPDATE photos SET content_hash=%s, perceptual_hash=%s, sharpness=%s, capture_ts=%s, "
+                        "updated_at=now() WHERE id=%s",
+                        (
+                            signature.get("content_hash"), signature.get("perceptual_hash"),
+                            signature.get("sharpness"), signature.get("capture_ts"), row["id"],
+                        ),
+                    )
+            if batch_changed:
+                cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (batch_changed,))
+                thumb_names.extend([r["thumb_name"] for r in cur.fetchall() if r["thumb_name"]])
+                cur.execute("DELETE FROM faces WHERE photo_id = ANY(%s)", (batch_changed,))
+                changed_ids.extend(batch_changed)
+        processed += len(prepared)
+        if progress:
+            try:
+                progress(processed, total_files)
+            except Exception:
+                logger.exception("album scan progress callback failed")
+        if cancelled:
+            break
 
-        if cleanup_deleted and found:
+    if not cancelled and cleanup_deleted and found:
+        with db.conn() as c:
+            cur = c.cursor(cursor_factory=RealDictCursor)
             cur.execute("SELECT id, path FROM photos WHERE album_id = %s", (album["id"],))
             existing = [(r["id"], r["path"]) for r in cur.fetchall()]
             to_delete = [pid for pid, p in existing if p not in found]
             for i in range(0, len(to_delete), 1000):
-                chunk = to_delete[i : i + 1000]
-                cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (chunk,))
+                chunk_ids = to_delete[i : i + 1000]
+                cur.execute("SELECT thumb_name FROM faces WHERE photo_id = ANY(%s)", (chunk_ids,))
                 thumb_names.extend([r["thumb_name"] for r in cur.fetchall() if r["thumb_name"]])
-                cur.execute("DELETE FROM photos WHERE id = ANY(%s)", (chunk,))
+                cur.execute("DELETE FROM photos WHERE id = ANY(%s)", (chunk_ids,))
             removed = len(to_delete)
-        cur.execute(
-            "UPDATE albums SET last_scan_at = now(), last_scan_found = %s WHERE id = %s",
-            (len(files), album["id"]),
-        )
-    try:
-        db.recompute_photo_groups()
-    except Exception:
-        logger.exception("failed to recompute duplicate/burst groups")
+        # last_scan is updated below only for a complete scan.
+
+    if not cancelled:
+        with db.conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                "UPDATE albums SET last_scan_at = now(), last_scan_found = %s WHERE id = %s",
+                (total_files, album["id"]),
+            )
+        try:
+            db.recompute_photo_groups()
+        except Exception:
+            logger.exception("failed to recompute duplicate/burst groups")
     if thumb_names:
         for name in thumb_names:
             try:
@@ -933,10 +1001,12 @@ def sync_album(album: dict, scan_settings: dict, cleanup_deleted: bool = True) -
                     p.unlink()
             except Exception:
                 pass
+    if thumb_names or changed_ids:
         faces.invalidate_index()
-    if changed_ids:
-        faces.invalidate_index()
-    return {"found": len(files), "added": added, "changed": changed, "removed": removed}
+    return {
+        "found": total_files, "added": added, "changed": changed,
+        "removed": removed, "cancelled": cancelled,
+    }
 
 
 def select_targets(kind: str, album_ids: Optional[list[int]], force: bool, analysis_settings: dict) -> list[dict]:

@@ -285,6 +285,7 @@ class JobManager:
         if face_settings.get("require_before_analysis") and not face_settings.get("enabled"):
             job_log(job_id, "warning", "已开启“仅分析已人脸识别的照片”，但人脸识别模块未启用，将直接分析。")
         targets: list[dict] = []
+        scan_cancelled = False
 
         if kind == "single":
             photo_id = options.get("photo_id")
@@ -310,10 +311,18 @@ class JobManager:
                 job_log(job_id, "warning", "没有可用的相册（请先在控制台添加并启用相册）")
             for album in albums:
                 try:
+                    _set_job(job_id, message=f"正在扫描相册「{album['name']}」…")
+                    album_name = album["name"]
+
+                    def on_scan_progress(done: int, total: int, name: str = album_name) -> None:
+                        _set_job(job_id, message=f"扫描相册「{name}」：{done}/{total}")
+
                     counts = analyzer.sync_album(
                         album,
                         scan_settings,
                         cleanup_deleted=bool(scan_settings.get("cleanup_deleted", True)),
+                        progress=on_scan_progress,
+                        cancel_check=lambda: self._is_cancel_requested(job_id),
                     )
                     job_log(
                         job_id,
@@ -321,8 +330,22 @@ class JobManager:
                         f"扫描相册「{album['name']}」：发现 {counts['found']} 张，新增 {counts['added']}，"
                         f"变更 {counts['changed']}，清理 {counts['removed']}",
                     )
+                    if counts.get("cancelled"):
+                        scan_cancelled = True
+                        job_log(job_id, "warning", f"扫描相册「{album['name']}」已取消")
+                        break
                 except Exception as exc:
                     job_log(job_id, "warning", f"扫描相册「{album['name']}」失败：{exc}")
+            if scan_cancelled:
+                with db.conn() as c:
+                    cur = c.cursor()
+                    cur.execute(
+                        "UPDATE jobs SET status='cancelled', message='扫描已取消（已提交扫描到的照片）', "
+                        "current_path=NULL, finished_at=now() WHERE id=%s",
+                        (job_id,),
+                    )
+                job_log(job_id, "warning", "任务结束：扫描已取消")
+                return
             album_filter = [a["id"] for a in albums]
             force = bool(options.get("force")) or kind == "full"
             if album_filter:

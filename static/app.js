@@ -290,7 +290,11 @@ function parseTags(value) {
 function jobCardHtml(j, showCancel = true) {
   const total = Number(j.total || 0);
   const processed = Number(j.processed || 0);
-  const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : (j.status === 'running' ? 0 : 100);
+  const unknownTotal = total <= 0 && ['queued', 'running'].includes(j.status);
+  const pct = unknownTotal ? 0 : (total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 100);
+  const countText = unknownTotal
+    ? (j.status === 'running' ? '扫描/准备中…' : '等待中…')
+    : `${processed}/${total}（成功 ${j.succeeded || 0} · 失败 ${j.failed || 0} · 跳过 ${j.skipped || 0}）${j.cancel_requested ? ' · 正在取消…' : ''}`;
   const canCancel = ['queued', 'running'].includes(j.status) && showCancel && !j.cancel_requested;
   return `<div class="job-card" data-job-id="${j.id}">
     <div class="job-head">
@@ -302,8 +306,8 @@ function jobCardHtml(j, showCancel = true) {
     </div>
     <div class="progress" style="margin-top:8px"><div class="progress-bar" style="width:${pct}%"></div></div>
     <div class="progress-meta">
-      <span>${processed}/${total || '?'}（成功 ${j.succeeded || 0} · 失败 ${j.failed || 0} · 跳过 ${j.skipped || 0}）${j.cancel_requested ? ' · 正在取消…' : ''}</span>
-      <span>${pct}%</span>
+      <span>${countText}</span>
+      <span>${unknownTotal ? '' : `${pct}%`}</span>
     </div>
     ${j.current_path ? `<div class="job-current">当前：${esc(j.current_path)}</div>` : ''}
     ${j.message ? `<div class="job-current">${esc(j.message)}</div>` : ''}
