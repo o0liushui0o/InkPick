@@ -108,6 +108,13 @@ def main() -> None:
 
     box = inkframe._fit_box_to_ratio((0.1, 0.1, 0.3, 0.9), 480 / 700)
     check(abs(box[2] / box[3] - 480 / 700) < 1e-6, "crop box is fitted to 480:700")
+    wide = Image.new("RGB", (1000, 500), (255, 255, 255))
+    cbox = inkframe._center_crop_box(wide)
+    check(
+        abs((cbox[2] * 1000) / (cbox[3] * 500) - 480 / 700) < 1e-6
+        and abs(cbox[0] - 0.49 * (1 - cbox[2])) < 1e-6,
+        "Spectra v2 fixed center crop is 1x cover at x=0.49",
+    )
     check(inkframe._parse_crop_box([0.1, 0.2, 0.5, 0.7], (1000, 1000)) is not None, "normalized AI crop parses")
     check(inkframe._parse_crop_box([100, 200, 250, 350], (1000, 1000)) is not None, "pixel AI crop parses")
     check(inkframe._parse_crop_box(None, (1000, 1000)) is None, "missing AI crop is rejected")
@@ -164,7 +171,7 @@ def main() -> None:
         "analysis": {},
         "photo_frame": {
             "candidate_count": 5, "memory_threshold": 70.0,
-            "viewing_distance_cm": 80.0, "dither_dbs": False, "font_path": "",
+            "viewing_distance_cm": 80.0, "dither_dbs": False, "ai_crop_check": True, "font_path": "",
         },
     }
     original_items = inkframe._photo_items

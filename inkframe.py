@@ -314,21 +314,17 @@ def _open_photo(path: Path) -> Image.Image:
 
 
 def _center_crop_box(im: Image.Image) -> tuple[float, float, float, float]:
+    """Fixed Spectra-v2 cover crop: 1x zoom, center (0.49, 0.52)."""
     w, h = im.size
     if w <= 0 or h <= 0:
         raise FrameError("原图尺寸非法")
     target_ratio = CANVAS_WIDTH / PHOTO_HEIGHT
-    ratio = w / h
-    if ratio > target_ratio:
-        cw = h * target_ratio
-        ch = h
-        x = (w - cw) / 2.0
-        y = 0.0
-    else:
-        cw = w
-        ch = w / target_ratio
-        x = 0.0
-        y = (h - ch) / 2.0
+    cw = min(float(w), float(h) * target_ratio)
+    ch = cw / target_ratio
+    x = (float(w) - cw) * 0.49
+    y = (float(h) - ch) * 0.52
+    x = max(0.0, min(float(w) - cw, x))
+    y = max(0.0, min(float(h) - ch, y))
     return (x / w, y / h, cw / w, ch / h)
 
 
@@ -497,23 +493,27 @@ def _palette():
 
 
 def _dither_photo(photo: Image.Image, settings: dict) -> Image.Image:
+    """Conservative Spectra 6 v2 pipeline: Sierra + light DBS.
+
+    The fixed parameters mirror the reference implementation supplied for
+    Waveshare 7.3" panels; AI crop checks are controlled separately by the
+    caller and must not mutate these tone/dither settings.
+    """
     try:
         from epaper_dithering import DitherOptions, DbsParams, dither_image
     except Exception as exc:
         raise FrameError("缺少 epaper-dithering 依赖，无法生成 6 色抖动图") from exc
     palette = _palette()
-    distance = float(settings.get("viewing_distance_cm") or 100.0)
-    dbs = DbsParams(viewing_distance_cm=distance, ppi=127.0, max_passes=10) if bool(settings.get("dither_dbs", True)) else False
     opts = DitherOptions(
-        mode="burkes",
+        mode="sierra",
         serpentine=True,
-        exposure=1.0,
-        saturation=1.03,
-        shadows=0.03,
-        highlights=0.05,
+        exposure=1.0353,
+        saturation=0.96,
+        shadows=0.16,
+        highlights=0.14,
         tone=0.08,
-        gamut=0.35,
-        dbs=dbs,
+        gamut=0.45,
+        dbs=DbsParams(viewing_distance_cm=50.0, ppi=127.0, max_passes=4),
         anchor=True,
         snap=True,
     )
@@ -722,22 +722,25 @@ def generate_for_date(target: date, settings: dict, *, exclude_ids: Optional[set
             box = _center_crop_box(original)
             cropped = _crop_photo(original, box)
             checks = []
-            check1 = _ai_crop_check(original, cropped, settings, allow_outside_window)
-            checks.append(check1)
             method = "center"
-            if not check1.get("ok"):
-                ai_crop = check1.get("crop")
-                if not ai_crop:
-                    rejected.append({"photo_id": item.get("id"), "reason": f"AI 要求重裁但未给出裁剪框：{check1.get('reason', '')}"})
-                    continue
-                box = _fit_box_to_ratio(ai_crop, CANVAS_WIDTH / PHOTO_HEIGHT)
-                cropped = _crop_photo(original, box)
-                check2 = _ai_crop_check(original, cropped, settings, allow_outside_window)
-                checks.append(check2)
-                method = "ai"
-                if not check2.get("ok"):
-                    rejected.append({"photo_id": item.get("id"), "reason": f"二次 AI 校验仍不通过：{check2.get('reason', '')}"})
-                    continue
+            # The Spectra-v2 reference algorithm fixes the crop.  AI recrop is
+            # opt-in only so the deterministic crop/centre can be reproduced.
+            if bool(frame_settings.get("ai_crop_check", False)):
+                check1 = _ai_crop_check(original, cropped, settings, allow_outside_window)
+                checks.append(check1)
+                if not check1.get("ok"):
+                    ai_crop = check1.get("crop")
+                    if not ai_crop:
+                        rejected.append({"photo_id": item.get("id"), "reason": f"AI 要求重裁但未给出裁剪框：{check1.get('reason', '')}"})
+                        continue
+                    box = _fit_box_to_ratio(ai_crop, CANVAS_WIDTH / PHOTO_HEIGHT)
+                    cropped = _crop_photo(original, box)
+                    check2 = _ai_crop_check(original, cropped, settings, allow_outside_window)
+                    checks.append(check2)
+                    method = "ai"
+                    if not check2.get("ok"):
+                        rejected.append({"photo_id": item.get("id"), "reason": f"二次 AI 校验仍不通过：{check2.get('reason', '')}"})
+                        continue
             bin_data, preview_data, preview = _render_final(item, cropped, settings)
             checks_j = [dict(c) for c in checks]
             return {

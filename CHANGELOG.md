@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.9.0] - 2026-12-28
+
+### Added
+
+- **电子相框 Spectra 6 v2 算法**：固定 1× cover 取景，中心 (0.49, 0.52)；无自定义预处理；官方色调（曝光 0.05EV、饱和度 0.96、阴影 0.16、高光 0.14、tone 0.08、gamut 0.45、anchor/snap）；Sierra 误差扩散（serpentine）+ 轻 DBS（50cm、127ppi、4 passes）；使用实测 v2 调色板与 4bpp E6 输出。AI 裁剪复检改为可选，默认关闭。
+- **扣分照片人工审核**：新增“扣分审核”页面。进入条件为检测到人脸、无精确“家人/亲属”标签（跃跃例外不适用）、最终 `memory_score` 在 50~55（扣 20 分前 >70）。每张只显示缩略图和“弃片 / 以上全弃片 / 优质片”三个按钮；优质片恢复 20 分；处理历史支持撤销；按 ID 升序、每批 10 张、接近底部预加载。
+- **坚果云数据库备份与恢复**：使用 `pg_dump` custom format 备份数据库，元数据记录 PostgreSQL/InkPick 版本、表数量、大小与 SHA-256，固定覆盖 `inkpick-database.dump/.json`；周期默认 10 天、自动备份默认关闭；页面显示云端/本机版本与数据库内容，恢复需二次确认并校验 SHA-256。镜像新增 PostgreSQL 16 客户端。
+- 新增 `photo_review_history` 表；`photos` 新增 `family_penalty`、`review_status`、`reviewed_at`。
+
+### Changed
+
+- `settings` 新增 `backup` 分区：`enabled`（默认 false）、`interval_days`（默认 10）、`webdav_directory`（默认 `/InkPick/backup`），复用电子相框的坚果云 WebDAV 凭据。
+- 相框设置移除 DBS 观看距离/开关控件，算法固定为规格值；`ai_crop_check` 默认 false。
+- 版本号升至 1.9.0。
+
+### Tests
+
+- 端到端测试增加到 **254** 项并全部通过，新增扣分审核（队列、弃片、以上全弃片、优质片+20、历史撤销）与坚果云数据库备份/版本元数据/恢复。
+- `inkframe_selftest.py` 增加到 **36** 项，覆盖固定中心裁剪。
+- 无头 Edge 验证审核页、处理历史弹窗、备份页版本/恢复控件。
+
 ## [1.8.1] - 2026-12-27
 
 ### Added

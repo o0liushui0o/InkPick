@@ -136,6 +136,7 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
                     photo_id,
                 ),
             )
+        faces.apply_family_review(photo_id, rec.get("memory_score"))
         return "ok", None
     except Exception as exc:
         err = str(exc)[:2000]

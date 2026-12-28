@@ -501,6 +501,32 @@ def main() -> None:
         float(capped_photo["photo"].get("memory_score") or 0) <= 55.0,
         "faces without 家人/亲属 tags are capped at 55",
     )
+    code, rv = api("/api/photo-reviews?limit=10")
+    ok(
+        code == 200 and rv.get("total") == 1
+        and any(int(it["id"]) == int(trip_photo["id"]) for it in rv.get("items") or []),
+        "penalized high-score photo enters review queue",
+    )
+    code, d = api(f"/api/photo-reviews/{trip_photo['id']}/action", "POST", {"action": "approve"})
+    ok(code == 200 and d.get("review_total") == 0, "review approve removes photo from queue")
+    _, approved = api(f"/api/photos/{trip_photo['id']}")
+    ok(abs(float(approved["photo"].get("memory_score") or 0) - 75.0) < 0.01, "review approve restores 20 points")
+    _, hist = api("/api/photo-reviews/history")
+    ok(hist.get("items") and hist["items"][0]["action"] == "approve", "review history records approve")
+    code, d = api(f"/api/photo-reviews/history/{hist['items'][0]['id']}/undo", "POST", {})
+    ok(code == 200 and d.get("review_total") == 1, "review history undo restores pending")
+    _, restored = api(f"/api/photos/{trip_photo['id']}")
+    ok(abs(float(restored["photo"].get("memory_score") or 0) - 55.0) < 0.01, "undo restores deducted score")
+    code, d = api(f"/api/photo-reviews/{trip_photo['id']}/action", "POST", {"action": "discard_above"})
+    ok(code == 200 and d.get("review_total") == 0, "discard-above removes pending photos")
+    _, hist = api("/api/photo-reviews/history")
+    code, d = api(f"/api/photo-reviews/history/{hist['items'][0]['id']}/undo", "POST", {})
+    ok(code == 200 and d.get("review_total") == 1, "discard-above history undo restores queue")
+    code, d = api(f"/api/photo-reviews/{trip_photo['id']}/action", "POST", {"action": "discard"})
+    ok(code == 200 and d.get("review_total") == 0, "review discard removes photo from queue")
+    _, hist = api("/api/photo-reviews/history")
+    code, d = api(f"/api/photo-reviews/history/{hist['items'][0]['id']}/undo", "POST", {})
+    ok(code == 200 and d.get("review_total") == 1, "discard history undo restores queue")
     _, ov = api("/api/overview")
     ok(ov["counts"].get("persons") == 2 and ov["counts"].get("faces") == 8, "overview face counts")
     _, pg = api("/api/photos?face_status=done&page_size=50")
@@ -961,6 +987,63 @@ def main() -> None:
         len(debug_lines) < 2 or debug_lines[0][:19] >= debug_lines[-1][:19],
         "debug logs return newest entries first",
     )
+
+    # 17b. Nutstore database backup / version metadata / restore
+    _, sd = api("/api/settings")
+    backup_defaults = (sd.get("settings") or {}).get("backup") or {}
+    ok(
+        backup_defaults.get("enabled") is False and backup_defaults.get("interval_days") == 10,
+        "database backup defaults: off, 10-day interval",
+    )
+    _, general = api("/api/settings")
+    original_title = ((general.get("settings") or {}).get("general") or {}).get("app_title") or "InkPick · 墨选"
+    marker_title = "InkPick backup marker"
+    code, d = api("/api/settings/general", "PUT", {"app_title": marker_title})
+    ok(code == 200, "set backup marker setting")
+    code, d = api("/api/settings/backup", "PUT", {"webdav_directory": "/InkPick/backup"})
+    ok(code == 200 and (d.get("settings") or {}).get("webdav_directory") == "/InkPick/backup", "backup directory saved")
+    code, d = api("/api/database/backups/run", "POST", {})
+    ok(code == 202 and d.get("started") is True, "database backup starts")
+    backup_done = False
+    last_backup = {}
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        code, bd = api("/api/database/backups")
+        last_backup = bd.get("backup") or {}
+        if last_backup.get("last_backup_status") == "success" and not bd.get("in_progress"):
+            backup_done = True
+            break
+        if last_backup.get("last_backup_status") == "failed":
+            raise AssertionError(f"database backup failed: {last_backup.get('last_backup_error')}")
+        time.sleep(1)
+    ok(backup_done, "database backup completes")
+    _, bd = api("/api/database/backups")
+    cloud_items = (bd.get("cloud") or {}).get("items") or []
+    ok(
+        len(cloud_items) == 1 and cloud_items[0].get("dump_present") is True
+        and cloud_items[0].get("pg_version") and cloud_items[0].get("app_version"),
+        "cloud backup metadata exposes PostgreSQL and InkPick versions",
+    )
+    ok(
+        bool((bd.get("local") or {}).get("pg_version"))
+        and (bd.get("local") or {}).get("app_version") == "1.9.0",
+        "local database/app version exposed",
+    )
+    code, d = api("/api/database/backups/restore", "POST", {
+        "meta_name": cloud_items[0]["meta_name"], "dump_name": cloud_items[0]["dump_name"],
+    })
+    ok(code == 400, "database restore requires explicit confirmation")
+    code, d = api("/api/settings/general", "PUT", {"app_title": "InkPick changed after backup"})
+    ok(code == 200, "change setting after backup")
+    code, d = api("/api/database/backups/restore", "POST", {
+        "confirm": True, "meta_name": cloud_items[0]["meta_name"],
+        "dump_name": cloud_items[0]["dump_name"],
+    })
+    ok(code == 200 and d.get("ok") is True, "database restore completes")
+    _, after = api("/api/settings")
+    recovered_title = ((after.get("settings") or {}).get("general") or {}).get("app_title")
+    ok(recovered_title == marker_title, "database restore recovers backed-up contents")
+    api("/api/settings/general", "PUT", {"app_title": original_title})
 
     # 18. legacy schema migration: remove what 1.2 added while keeping old photos table
     legacy_sql = (

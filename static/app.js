@@ -24,6 +24,13 @@ const state = {
   unassignedTotal: 0,
   pollTimer: null,
   modalTimer: null,
+  backupTimer: null,
+  reviewObserver: null,
+  reviewLoading: false,
+  reviewDone: false,
+  reviewItems: [],
+  reviewTotal: 0,
+  reviewAfterId: 0,
 };
 
 const JOB_LABELS = {
@@ -430,6 +437,8 @@ function schedulerSummary(settings, nextInc) {
 
 function clearTimers() {
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  if (state.backupTimer) { clearTimeout(state.backupTimer); state.backupTimer = null; }
+  if (state.reviewObserver) { state.reviewObserver.disconnect(); state.reviewObserver = null; }
 }
 
 async function aiWindowDecision() {
@@ -1060,8 +1069,9 @@ const SETTING_SPECS = {
   photo_frame: {
     enabled: 'bool', memory_threshold: 'number', candidate_count: 'number', days_ahead: 'number',
     webdav_url: 'text', webdav_username: 'text', webdav_password: 'text', webdav_directory: 'text',
-    viewing_distance_cm: 'number', dither_dbs: 'bool', font_path: 'text',
+    viewing_distance_cm: 'number', dither_dbs: 'bool', ai_crop_check: 'bool', font_path: 'text',
   },
+  backup: { enabled: 'bool', interval_days: 'number', webdav_directory: 'text' },
 };
 
 function collectBySpec(form, spec) {
@@ -2309,10 +2319,41 @@ async function openPersonModal(pid) {
  * 数据库与系统
  * ========================================================================= */
 
+function backupCloudDetailHtml(item, local) {
+  if (!item) return '<div class="empty">云端还没有数据库备份。</div>';
+  const c = item.counts || {};
+  const localCounts = local.counts || {};
+  const disabled = !item.dump_present || state.backupData?.in_progress || state.backupData?.restoring;
+  return `
+    <div class="kv-grid" style="margin-top:10px">
+      <div class="kv"><div class="k">云端备份</div><div class="v">PostgreSQL ${esc(item.pg_version || '—')} · InkPick ${esc(item.app_version || '—')}<br><span class="muted small">${esc(fmtDate(item.created_at))}</span></div></div>
+      <div class="kv"><div class="k">本机数据库</div><div class="v">PostgreSQL ${esc(local.pg_version || '—')} · InkPick ${esc(local.app_version || '—')}<br><span class="muted small">${esc(local.database || '—')} · ${fmtBytes(local.size_bytes)}</span></div></div>
+      <div class="kv"><div class="k">备份内容</div><div class="v">照片 ${Number(c.photos || 0)} · 相册 ${Number(c.albums || 0)} · 人物 ${Number(c.persons || 0)} · 人脸 ${Number(c.faces || 0)} · 设置 ${Number(c.settings || 0)}</div></div>
+      <div class="kv"><div class="k">备份文件</div><div class="v">${esc(item.dump_name || 'inkpick-database.dump')} · ${fmtBytes(item.dump_size || item.remote_dump_size)}<br><span class="muted small">SHA-256 ${esc(String(item.dump_sha256 || '').slice(0, 16))}${item.dump_present ? '' : ' · 云端 dump 缺失'}</span></div></div>
+    </div>
+    <div class="form-row" style="margin-top:12px">
+      <button class="btn small danger" data-action="backup-restore" ${disabled ? 'disabled' : ''}>恢复此备份</button>
+      <span class="small muted">恢复会用云端备份覆盖当前数据库（包括设置、照片记录、人物、任务和审核记录）。</span>
+    </div>`;
+}
+
+function updateBackupCloudDetail() {
+  const sel = document.getElementById('backup-select');
+  const box = document.getElementById('backup-cloud-detail');
+  if (!box || !state.backupData) return;
+  const items = state.backupData.cloud?.items || [];
+  const idx = sel ? Math.max(0, Number(sel.value || 0)) : 0;
+  box.innerHTML = backupCloudDetailHtml(items[idx], state.backupData.local || {});
+}
+
 async function renderDatabase() {
+  clearTimers();
   contentEl().innerHTML = '<div class="loading">检测数据库…</div>';
   try {
-    const [dd, sd] = await Promise.all([api('/api/db/status'), api('/api/system')]);
+    const [dd, sd, bd] = await Promise.all([
+      api('/api/db/status'), api('/api/system'), api('/api/database/backups'),
+    ]);
+    state.backupData = bd;
     const db = dd.db;
     const sys = sd;
     updateDbBadge(db);
@@ -2343,6 +2384,40 @@ async function renderDatabase() {
         </div>
         ${tables.length ? `<details style="margin-top:14px"><summary>数据表与占用空间</summary><div class="table-wrap"><table class="table"><thead><tr><th>表名</th><th>占用空间</th></tr></thead><tbody>${tables.map((t) => `<tr><td class="mono">${esc(t.relname)}</td><td>${fmtBytes(t.size_bytes)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
       </div>
+      <div class="card" id="backup-card">
+        <div class="card-head"><h3>数据库备份与恢复（坚果云）</h3><button class="btn small" data-action="database-refresh">刷新</button></div>
+        ${bd.configured ? '' : '<div class="alert warn">还没有可用的坚果云 WebDAV 账号，请先到 <a href="#/frame">电子相框</a> 配置 WebDAV；备份会复用该账号。</div>'}
+        <form id="form-backup" class="settings-grid">
+          <label class="check"><input type="checkbox" name="enabled" ${bd.backup?.enabled ? 'checked' : ''}> 启用自动备份（默认关闭）</label>
+          <label>备份周期（天，默认 10）<input type="number" name="interval_days" min="1" max="365" step="1" value="${esc(bd.backup?.interval_days ?? 10)}"></label>
+          <label>云端备份目录<input name="webdav_directory" value="${esc(bd.backup?.webdav_directory || '/InkPick/backup')}" placeholder="/InkPick/backup"></label>
+          <div class="span-3 small muted">复用电子相框的坚果云 WebDAV 账号；备份目录默认 <code>/InkPick/backup</code>。每次备份直接覆盖云端固定的 <code>inkpick-database.dump</code> 与元数据 JSON，不保留历史版本。</div>
+        </form>
+        <div class="form-row" style="margin-top:8px">
+          <button class="btn small primary" data-action="backup-save">保存备份设置</button>
+          <button class="btn small" data-action="backup-run" ${(!bd.configured || bd.in_progress || bd.restoring) ? 'disabled' : ''}>立即备份</button>
+          ${bd.in_progress ? '<span class="badge blue">正在备份…</span>' : ''}
+        </div>
+        <div class="hint" style="margin-top:10px">
+          最近备份：${bd.backup?.last_backup_status === 'failed' ? '<span class="badge err">失败</span>' : (bd.backup?.last_backup_at ? '<span class="badge ok">成功</span>' : '<span class="badge">尚未备份</span>')}
+          ${bd.backup?.last_backup_at ? ` ${esc(fmtDate(bd.backup.last_backup_at))}` : ''}
+          ${bd.backup?.last_backup_size ? ` · ${fmtBytes(bd.backup.last_backup_size)}` : ''}
+        </div>
+        ${bd.backup?.last_backup_error ? `<div class="alert err">${esc(bd.backup.last_backup_error)}</div>` : ''}
+        ${bd.cloud?.error ? `<div class="alert err">云端读取失败：${esc(bd.cloud.error)}</div>` : ''}
+        <div class="grid-2" style="margin-top:12px">
+          <div>
+            <div class="small muted">本机数据库</div>
+            <div style="margin-top:4px">PostgreSQL <b>${esc(bd.local?.pg_version || '—')}</b> · InkPick <b>${esc(bd.local?.app_version || '—')}</b></div>
+            <div class="small muted" style="margin-top:4px">${esc(bd.local?.database || '—')} · ${fmtBytes(bd.local?.size_bytes)}</div>
+          </div>
+          <div>
+            <div class="small muted">云端备份（选中后显示版本与内容）</div>
+            ${(bd.cloud?.items || []).length ? `<select id="backup-select" style="width:100%;margin-top:4px">${bd.cloud.items.map((it, i) => `<option value="${i}">${esc(fmtDate(it.created_at))} · PostgreSQL ${esc(it.pg_version || '—')} · InkPick ${esc(it.app_version || '—')}</option>`).join('')}</select>` : '<div class="empty" style="padding:8px">云端还没有备份。</div>'}
+            <div id="backup-cloud-detail"></div>
+          </div>
+        </div>
+      </div>
       <div class="card">
         <div class="card-head"><h3>运行环境</h3></div>
         <div class="kv-grid">
@@ -2360,12 +2435,67 @@ async function renderDatabase() {
           <div class="kv"><div class="k">数据库连接（已脱敏）</div><div class="v mono">${esc(sys.database.url)}</div></div>
         </div>
       </div>`;
+    const backupSelect = document.getElementById('backup-select');
+    if (backupSelect) backupSelect.addEventListener('change', updateBackupCloudDetail);
+    updateBackupCloudDetail();
+    if (bd.in_progress) {
+      state.backupTimer = setTimeout(() => {
+        if (state.page === 'database') renderDatabase();
+      }, 2000);
+    }
   } catch (e) {
     contentEl().innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
   }
 }
 
 actions['database-refresh'] = () => renderDatabase();
+
+actions['backup-save'] = async () => {
+  const form = document.getElementById('form-backup');
+  if (!form) return;
+  try {
+    await saveSection('backup', collectBySpec(form, SETTING_SPECS.backup));
+    renderDatabase();
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+};
+
+actions['backup-run'] = async (el) => {
+  el.disabled = true;
+  try {
+    await api('/api/database/backups/run', { method: 'POST', body: {} });
+    toast('备份已开始，正在生成并上传…');
+    renderDatabase();
+  } catch (e) {
+    toast(e.message, 'err');
+    el.disabled = false;
+  }
+};
+
+actions['backup-restore'] = async (el) => {
+  const items = state.backupData?.cloud?.items || [];
+  const select = document.getElementById('backup-select');
+  const item = items[Math.max(0, Number((select && select.value) || 0))];
+  if (!item) return;
+  const ok = await confirmDialog(
+    `确定用云端备份覆盖当前数据库？<br><br>云端：PostgreSQL <b>${esc(item.pg_version || '—')}</b> · InkPick <b>${esc(item.app_version || '—')}</b><br>本机：PostgreSQL <b>${esc(state.backupData?.local?.pg_version || '—')}</b> · InkPick <b>${esc(state.backupData?.local?.app_version || '—')}</b><br><br>当前数据库的所有数据都会被替换，建议先点“立即备份”。`,
+    { title: '恢复数据库', okText: '恢复并覆盖', danger: true },
+  );
+  if (!ok) return;
+  el.disabled = true;
+  try {
+    await api('/api/database/backups/restore', {
+      method: 'POST',
+      body: { confirm: true, meta_name: item.meta_name, dump_name: item.dump_name },
+    });
+    toast('数据库已恢复，正在刷新页面…');
+    setTimeout(() => location.reload(), 1200);
+  } catch (e) {
+    toast(e.message, 'err');
+    el.disabled = false;
+  }
+};
 
 /* =========================================================================
  * 电子相框 / 墨水屏
@@ -2469,11 +2599,10 @@ async function renderFrame() {
             <div class="settings-grid" style="margin-top:10px">
               <label>每轮候选照片数（InkTime 默认 5）<input type="number" name="candidate_count" min="1" max="20" value="${esc(f.candidate_count)}"></label>
               <label>未来覆盖天数（含今天，默认 30）<input type="number" name="days_ahead" min="1" max="60" value="${esc(f.days_ahead)}"></label>
-              <label>DBS 观看距离（厘米）<input type="number" name="viewing_distance_cm" min="20" max="500" value="${esc(f.viewing_distance_cm)}"></label>
-              <label class="check"><input type="checkbox" name="dither_dbs" ${f.dither_dbs !== false ? 'checked' : ''}> 启用 DBS 精修（更慢，画质更好）</label>
+              <label class="check"><input type="checkbox" name="ai_crop_check" ${f.ai_crop_check ? 'checked' : ''}> 启用 AI 裁剪复检（默认关闭；关闭时按固定中心 0.49/0.52、1× 取景）</label>
               <label class="span-2">字体文件路径（留空=内置 Noto Serif CJK）<input name="font_path" value="${esc(f.font_path || '')}" placeholder="留空自动选择"></label>
             </div>
-            <div class="small muted" style="margin-top:8px">抖动使用实测的 Waveshare 7.3" Spectra 6 调色板，OKLab 匹配、Burkes 初始误差扩散 + DBS 精修；文字和留白区域保持纯色。</div>
+            <div class="small muted" style="margin-top:8px">抖动使用实测的 Waveshare 7.3" Spectra 6 v2 调色板：Sierra 误差扩散 + 轻 DBS（50cm / 127ppi / 4 passes），固定曝光 0.05EV、饱和度 0.96、阴影 0.16、高光 0.14、tone 0.08、gamut 0.45、anchor/snap；文字和留白区域保持纯色。</div>
           </details>
         </form>
         <div class="frame-toolbar">
@@ -2597,6 +2726,178 @@ async function renderLogs() {
 actions['logs-refresh'] = () => renderLogs();
 
 /* =========================================================================
+ * 扣分审核
+ * ========================================================================= */
+
+const REVIEW_ACTION_LABELS = {
+  discard: '弃片',
+  discard_above: '以上全弃片',
+  approve: '优质片（恢复 20 分）',
+};
+
+function reviewCardHtml(item) {
+  const id = Number(item.id);
+  return `<div class="review-card" data-review-card="${id}">
+    <img loading="lazy" src="/api/photos/${id}/thumbnail?w=720" alt="审核照片" data-action="photo-open" data-id="${id}">
+    <div class="review-actions">
+      <button class="btn small review-discard" type="button" data-action="review-action" data-id="${id}" data-review-action="discard">弃片</button>
+      <button class="btn small review-above" type="button" data-action="review-action" data-id="${id}" data-review-action="discard_above">以上全弃片</button>
+      <button class="btn small review-approve" type="button" data-action="review-action" data-id="${id}" data-review-action="approve">优质片</button>
+    </div>
+  </div>`;
+}
+
+function updateReviewCount() {
+  const total = document.getElementById('review-total');
+  if (total) total.textContent = String(state.reviewTotal || 0);
+  const empty = document.getElementById('review-empty');
+  if (empty) empty.style.display = state.reviewItems.length ? 'none' : '';
+}
+
+function updateReviewEmptyText() {
+  const empty = document.getElementById('review-empty');
+  if (!empty) return;
+  empty.textContent = state.reviewTotal ? '继续向下滚动加载…' : '没有需要人工审核的扣分照片。';
+  empty.style.display = state.reviewItems.length ? 'none' : '';
+}
+
+async function loadReviewPage(reset = false) {
+  if (state.reviewLoading || (!reset && state.reviewDone)) return;
+  state.reviewLoading = true;
+  let shouldMore = false;
+  try {
+    const d = await api(`/api/photo-reviews?limit=10&after_id=${reset ? 0 : state.reviewAfterId}`);
+    const items = d.items || [];
+    if (reset) {
+      state.reviewItems = [];
+      state.reviewAfterId = 0;
+      state.reviewDone = false;
+      const list = document.getElementById('review-list');
+      if (list) list.innerHTML = '';
+    }
+    state.reviewTotal = Number(d.total || 0);
+    const list = document.getElementById('review-list');
+    if (items.length && list) {
+      for (const item of items) state.reviewItems.push(item);
+      list.insertAdjacentHTML('beforeend', items.map(reviewCardHtml).join(''));
+      state.reviewAfterId = Number(d.next_after_id || items[items.length - 1].id);
+    }
+    state.reviewDone = !d.has_more || items.length < 10 || state.reviewItems.length >= state.reviewTotal;
+    shouldMore = state.reviewTotal - state.reviewItems.length <= 10 && !state.reviewDone;
+    updateReviewCount();
+    updateReviewEmptyText();
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    state.reviewLoading = false;
+  }
+  if (shouldMore) await loadReviewPage(false);
+}
+
+async function renderReview() {
+  clearTimers();
+  state.reviewItems = [];
+  state.reviewAfterId = 0;
+  state.reviewTotal = 0;
+  state.reviewDone = false;
+  state.reviewLoading = false;
+  contentEl().innerHTML = `
+    <div class="review-top">
+      <h3>一共 <span id="review-total">0</span> 张待审核</h3>
+      <button class="btn small" data-action="review-history">处理历史</button>
+    </div>
+    <div id="review-list" class="review-feed"></div>
+    <div id="review-empty" class="empty">加载中…</div>
+    <div id="review-sentinel" style="height:1px"></div>`;
+  await loadReviewPage(true);
+  const sentinel = document.getElementById('review-sentinel');
+  if (sentinel && 'IntersectionObserver' in window) {
+    state.reviewObserver = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadReviewPage(false);
+    }, { rootMargin: '2500px 0px' });
+    state.reviewObserver.observe(sentinel);
+  }
+}
+
+function reviewHistoryLabel(action) {
+  return REVIEW_ACTION_LABELS[action] || action;
+}
+
+async function openReviewHistory() {
+  openModal('扣分审核处理历史', '<div class="loading">读取处理历史…</div>', {
+    size: 'wide',
+    onMount: async (overlay) => {
+      const body = overlay.querySelector('.modal-body');
+      async function load() {
+        try {
+          const d = await api('/api/photo-reviews/history');
+          const rows = d.items || [];
+          body.innerHTML = rows.length ? `<div class="review-history-list">${rows.map((row) => {
+            const undone = !!row.undone_at;
+            const trigger = row.trigger_filename ? ` · ${esc(row.trigger_filename)}` : '';
+            return `<div class="review-history-row">
+              <div>
+                <strong>${esc(reviewHistoryLabel(row.action))}</strong>
+                <span class="muted small">${esc(fmtDate(row.created_at))}${trigger} · ${Number(row.affected_count || 0)} 张</span>
+              </div>
+              <div>${undone ? '<span class="badge">已撤销</span>' : `<button class="btn small" data-action="review-undo" data-id="${Number(row.id)}">撤销</button>`}</div>
+            </div>`;
+          }).join('')}</div>` : '<div class="empty">还没有处理记录。</div>';
+        } catch (e) {
+          body.innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+        }
+      }
+      await load();
+    },
+  });
+}
+
+actions['review-action'] = async (el) => {
+  const id = Number(el.dataset.id);
+  const action = el.dataset.reviewAction;
+  if (!id || !action) return;
+  el.disabled = true;
+  try {
+    const d = await api(`/api/photo-reviews/${id}/action`, { method: 'POST', body: { action } });
+    const affected = new Set((d.ids || [id]).map(Number));
+    state.reviewItems = state.reviewItems.filter((it) => !affected.has(Number(it.id)));
+    for (const rid of affected) {
+      const card = document.querySelector(`[data-review-card="${rid}"]`);
+      if (card) card.remove();
+    }
+    state.reviewTotal = Number(d.review_total || 0);
+    updateReviewCount();
+    updateReviewEmptyText();
+    if (state.reviewTotal > 0 && state.reviewItems.length === 0) {
+      await loadReviewPage(false);
+    } else if (state.reviewTotal - state.reviewItems.length <= 10 && !state.reviewDone) {
+      await loadReviewPage(false);
+    }
+  } catch (e) {
+    toast(e.message, 'err');
+    el.disabled = false;
+  }
+};
+
+actions['review-history'] = () => openReviewHistory();
+
+actions['review-undo'] = async (el) => {
+  const id = Number(el.dataset.id);
+  if (!id) return;
+  el.disabled = true;
+  try {
+    await api(`/api/photo-reviews/history/${id}/undo`, { method: 'POST' });
+    toast('已撤销该次处理');
+    closeModal();
+    await renderReview();
+    openReviewHistory();
+  } catch (e) {
+    toast(e.message, 'err');
+    el.disabled = false;
+  }
+};
+
+/* =========================================================================
  * 路由
  * ========================================================================= */
 
@@ -2609,6 +2910,7 @@ const routes = {
   frame: { title: '电子相框', sub: '7.3 寸六色墨水屏选片、预览与坚果云同步', render: renderFrame },
   gallery: { title: '照片图库', sub: '查看已打分与已写文案的照片', render: renderGallery },
   faces: { title: '人脸管理', sub: '本地人脸识别、人物聚合、标签与关系', render: renderFaces },
+  review: { title: '扣分审核', sub: '因非家人/非亲属标签被扣 20 分的高分照片人工复核', render: renderReview },
   database: { title: '数据库与系统', sub: '连接检测、运行环境与数据统计', render: renderDatabase },
   logs: { title: '日志', sub: '应用运行日志', render: renderLogs },
 };

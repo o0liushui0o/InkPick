@@ -1542,14 +1542,7 @@ def photo_face_context(photo_id: int) -> str:
     return _person_context(photo_id)
 
 
-def photo_memory_cap(photo_id: int) -> Optional[float]:
-    """Safety cap for the 'neither family nor relative' rule.
-
-    The VLM prompt is the primary implementation.  This deterministic cap keeps
-    a photo with detected faces but no exact 家人/亲属 tag from exceeding 55.
-    A person named 跃跃 keeps its special 75 floor.  The cap is only returned
-    when faces exist; landscapes/other non-people photos are unaffected.
-    """
+def _family_review_info(photo_id: int) -> Optional[dict]:
     try:
         with db.conn() as c:
             cur = c.cursor()
@@ -1575,13 +1568,97 @@ def photo_memory_cap(photo_id: int) -> Optional[float]:
             )
             row = cur.fetchone()
     except Exception:
-        logger.exception("failed to compute memory cap for photo %s", photo_id)
+        logger.exception("failed to inspect family tags for photo %s", photo_id)
         return None
-    if not row or not bool(row[0]):
+    if not row:
         return None
-    if bool(row[1]) or bool(row[2]) or bool(row[3]):
+    return {
+        "has_faces": bool(row[0]),
+        "family": bool(row[1]),
+        "relative": bool(row[2]),
+        "yaoyue": bool(row[3]),
+    }
+
+
+def photo_memory_cap(photo_id: int) -> Optional[float]:
+    """Safety cap for the 'neither family nor relative' rule.
+
+    The VLM prompt is the primary implementation. This deterministic cap keeps
+    a photo with detected faces but no exact 家人/亲属 tag from exceeding 55.
+    A person named 跃跃 keeps its special 75 floor.
+    """
+    info = _family_review_info(photo_id)
+    if not info or not info["has_faces"]:
+        return None
+    if info["family"] or info["relative"] or info["yaoyue"]:
         return None
     return 55.0
+
+
+def apply_family_review(photo_id: int, memory_score: Optional[float]) -> None:
+    """Reset review metadata after an analysis run.
+
+    The review page covers photos with faces, no exact 家人/亲属 tag, a
+    deducted score and a final score above 50 (the pre-deduction score was
+    above 70).  All other photos are reset to review_status='none'.
+    """
+    info = _family_review_info(photo_id)
+    penalty = 0
+    if info and info["has_faces"] and not info["family"] and not info["relative"] and not info["yaoyue"]:
+        penalty = 20
+    try:
+        score = float(memory_score) if memory_score is not None else 0.0
+    except Exception:
+        score = 0.0
+    status = "pending" if penalty == 20 and score > 50.0 else "none"
+    try:
+        with db.conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                "UPDATE photos SET family_penalty=%s, review_status=%s, reviewed_at=NULL, "
+                "updated_at=now() WHERE id=%s",
+                (penalty, status, int(photo_id)),
+            )
+    except Exception:
+        logger.exception("failed to update family review status for photo %s", photo_id)
+
+
+def reconcile_family_review() -> int:
+    """Backfill the review queue for analyses made before 1.9.0.
+
+    Only scores in (50, 55] are considered: that is the result of a high
+    pre-penalty score after the -20 rule and the 55 ceiling. Older 70+ scores
+    that predate the rule are left untouched until they are reanalyzed.
+    """
+    try:
+        with db.conn() as c:
+            cur = c.cursor()
+            cur.execute(
+                """
+                UPDATE photos ph
+                SET family_penalty=20, review_status='pending', reviewed_at=NULL, updated_at=now()
+                WHERE ph.status='analyzed' AND ph.duplicate_of IS NULL
+                  AND ph.review_status='none' AND ph.family_penalty=0
+                  AND ph.memory_score > 50 AND ph.memory_score <= 55
+                  AND EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = ph.id)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM faces f JOIN persons p ON p.id = f.person_id
+                    WHERE f.photo_id = ph.id AND p.tags @> '["家人"]'::jsonb
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM faces f JOIN persons p ON p.id = f.person_id
+                    WHERE f.photo_id = ph.id AND p.tags @> '["亲属"]'::jsonb
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM faces f JOIN persons p ON p.id = f.person_id
+                    WHERE f.photo_id = ph.id AND COALESCE(p.name, '') LIKE '%%跃跃%%'
+                  )
+                """
+            )
+            return int(cur.rowcount or 0)
+    except Exception:
+        logger.exception("failed to reconcile family review queue")
+        return 0
 
 
 def face_status_counts() -> dict:

@@ -8,7 +8,7 @@
 - 数据库：PostgreSQL 16（容器 `inkpick-db`），由 `docker-compose.yml` 一并部署
 - 许可证：MIT（见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）
 
-> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重；1.7.1 起自动/手动选中的照片都会立即标记已展示，并在启动时回填旧日期状态；1.7.2 起相册扫描分批提交、可取消并优化大图解码；1.8.0 起人脸自动聚合、小脸组折叠、相册人脸识别按钮与分析任务队列序号；1.8.1 起人脸推理线程可调（默认2）、无任务时自动释放人脸模型。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
+> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重；1.7.1 起自动/手动选中的照片都会立即标记已展示，并在启动时回填旧日期状态；1.7.2 起相册扫描分批提交、可取消并优化大图解码；1.8.0 起人脸自动聚合、小脸组折叠、相册人脸识别按钮与分析任务队列序号；1.8.1 起人脸推理线程可调（默认2）、无任务时自动释放人脸模型；1.9.0 起电子相框改用 Spectra 6 v2（Sierra + 轻 DBS）、新增扣分照片人工审核和坚果云数据库备份/恢复。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
 
 ---
 
@@ -27,10 +27,12 @@
 | 图库 | 缩略图网格、筛选（相册/状态含重复副本/人脸状态/相框展示/去重状态/最低回忆分/最低美观分/有无一句话/有无 GPS/类型/拍摄日期/分析日期/全文搜索）、排序、分页、导出 CSV；照片卡片与详情显示“相框已展示”“重复副本”“连拍组”；点击查看大图与全部信息（描述、一句话、理由、EXIF、原始模型返回 JSON） |
 | 图库编辑 | 直接修改 caption、side_caption、reason、type、memory_score、beauty_score；单张重新分析；删除记录（不删原图） |
 | 人脸识别 | 可选开启（默认关闭）的本地 InsightFace 人脸检测/识别；后台按单张顺序处理，模型推理线程数可调（默认 2、最大 16）；无待识别照片达到空闲阈值后自动销毁模型释放内存；CPU/内存超阈值自动暂停、恢复后继续；模型默认走 HF 镜像加速（可改地址、可配代理），可手动下载并显示进度/速度；**后台自动聚合未分组人脸**、按人脸数降序展示人物、可选把小脸人物折叠为“人脸少于 N 张”组；相册行有独立“人脸识别”优先按钮；合并、重新匹配/重新识别、标签、人物关系；得分时把人物姓名、标签与**人物关系**注入提示词；完全本地 CPU，不上传人脸服务 |
-| 数据库与系统 | 连接状态、延迟、PostgreSQL 版本、库名、脱敏连接串、数据库大小、各表数量与占用空间；应用/Python/平台/CPU/内存/磁盘/运行时长/路径/后台调度状态；`/healthz` 健康检查 |
+| 扣分审核 | 无“家人/亲属”标签且人脸照片被扣 20 分、扣前 >70（最终分 50-55）进入待审核队列；页面只显示照片与“弃片 / 以上全弃片 / 优质片”三个按钮，点击图片打开详情；优质片恢复 20 分；处理历史可撤销；接近底部预加载，无分页 |
+| 数据库备份与恢复 | 坚果云 WebDAV 备份 PostgreSQL 16 数据库（pg_dump custom format）与元数据（PG/InkPick 版本、表数量、大小、SHA-256）；固定覆盖 `inkpick-database.dump/.json`；支持手动或周期（默认10天、默认关闭）自动备份；恢复前显示云端/本机版本、二次确认，恢复时校验 SHA-256；复用电子相框的坚果云账号 |
+| 数据库与系统 | 连接状态、延迟、PostgreSQL 版本、库名、脱敏连接串、数据库大小、各表数量与占用空间；应用/Python/平台/CPU/内存/磁盘/运行时长/路径/后台调度状态；坚果云数据库备份/版本识别/恢复；`/healthz` 健康检查 |
 | 日志 | 应用日志与任务日志**最新在上**；默认“简洁模式”（把运行事件整理成中文，折叠错误堆栈），可切换“调试模式”查看原始日志与堆栈；下载原始日志；5MB 轮转保留 3 份；任务日志在任务行内查看 |
 | 安全 | 可选控制台密码（`INKPICK_ADMIN_PASSWORD`）；相册路径默认限制在 `/albums` 内；所有相册只读挂载；图片仅通过已入库记录读取 |
-| 电子相框 | 面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；复刻 InkTime“历史上的今天”选片（阈值可改、5 选 1）；**完全重复文件与连拍相似组每组只选一张最佳代表**；AI 裁剪复检与一次重裁；OKLab + Burkes + DBS 6 色抖动；E6 4bpp `.bin`；坚果云 WebDAV 上传/清理/未来 30 天补齐；控制台 30 天预览与逐日重新选片 |
+| 电子相框 | 面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；复刻 InkTime“历史上的今天”选片（阈值可改、5 选 1）；**完全重复文件与连拍相似组每组只选一张最佳代表**；Spectra 6 v2 固定取景（中心 0.49/0.52、1× cover，默认不 AI 裁剪）；OKLab 最近色 + Sierra 误差扩散 + 轻 DBS（50cm/127ppi/4 passes）；E6 4bpp `.bin`；坚果云 WebDAV 上传/清理/未来 30 天补齐；控制台 30 天预览与逐日重新选片 |
 
 ## 目录结构
 
@@ -39,10 +41,11 @@ InkPick/
 ├── app.py                  # Flask 应用与控制台 API
 ├── analyzer.py             # 取图/EXIF/城市/模型调用/相册扫描/单张分析
 ├── jobs.py                 # 任务队列 + 调度器
+├── backup.py               # 坚果云数据库备份、版本元数据与恢复
 ├── db.py                   # PostgreSQL 连接、建表、设置读写
 ├── defaults.py             # 默认设置（含人脸）、提示词、内置服务商与关闭思考参数
 ├── faces.py                # 本地人脸识别引擎、资源保护、后台识别人脸、人物/标签/关系
-├── inkframe.py             # 电子相框选片、AI 裁剪、布局、6 色抖动、.bin、每日调度
+├── inkframe.py             # 电子相框选片、固定取景/可选 AI 裁剪、布局、6 色抖动、.bin、每日调度
 ├── webdav.py               # 轻量 WebDAV 客户端（坚果云）
 ├── config.py               # 环境变量
 ├── data/
@@ -112,7 +115,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.8.1"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.9.0"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -152,7 +155,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.8.1`、`1.8` 等（推送 `v1.8.1` 标签时生成）。
+- 版本标签：`1.9.0`、`1.9` 等（推送 `v1.9.0` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -166,7 +169,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.8.1 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.9.0 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
@@ -254,6 +257,14 @@ systemctl status inkpick.service
 - **宝宝跨年龄**：识别时按已有人脸的最大相似度匹配（不是只看一个平均脸）；可调低匹配/聚合阈值，使用“自动聚合 + 手动合并”纠正；`antelopev2` 精度更高也更慢更占内存
 - 隐私：人脸识别完全在本机 CPU 上执行，照片不会上传到外部人脸服务
 
+### 扣分审核
+- 适用对象：照片检测到人脸、没有任何精确“家人/亲属”标签、姓名为跃跃的例外不适用；分析结果 `memory_score` 在 50~55 之间（扣 20 分前 >70）的 `review_status=pending` 照片
+- 页面：顶部显示待审核总数与“处理历史”；每张卡片只显示缩略图和三个按钮：**弃片**（黄色，不再审核）、**以上全弃片**（红色，当前及之前所有待审核照片都不再审核）、**优质片**（绿色，恢复 20 分并不再审核）；点击图片打开照片详情；不显示一句话、描述和理由
+- 顺序：按照片 ID 升序；`以上全弃片` 会影响当前 ID 及更小 ID 的待审核照片；“处理历史”记录每次操作、影响张数和撤销按钮，撤销会恢复原分数与待审核状态
+- 滚动：每批 10 张；接近底部或剩余 ≤10 张时预加载下一批，无分页
+- 旧照片：升级后在启动时回填 `memory_score` 在 50~55 的无标签人脸照片；更早的 70+ 旧分数不会被自动重算，仍需先重新分析
+- `photo_review_history` 保存每次操作的 details（照片 ID、分数前后、状态前后）供撤销
+
 ### 打分与文案
 - **打分标准提示词**：`scoring_system`（要求模型输出 JSON：`caption` / `type` / `memory_score` / `beauty_score` / `reason`）与 `scoring_user`；内置内容与原项目 `call_vlm()` 完全一致
 - **一句话文案标准提示词**：`side_system` 与 `side_user`；内置内容与原项目 `generate_side_caption()` 完全一致
@@ -283,11 +294,11 @@ systemctl status inkpick.service
 
 ### 电子相框
 - 默认关闭。面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；页面在“输出 → 电子相框”
-- 设置：启停、回忆分阈值（默认 70，严格大于）、候选照片数（默认 5）、未来覆盖天数（默认 30，含今天）、坚果云 WebDAV 地址/账号/应用密码/数据目录、DBS 观看距离与字体路径；WebDAV 密码只在服务端保存，接口只返回是否已设置
+- 设置：启停、回忆分阈值（默认 70，严格大于）、候选照片数（默认 5）、未来覆盖天数（默认 30，含今天）、坚果云 WebDAV 地址/账号/应用密码/数据目录、字体路径、是否启用 AI 裁剪复检（默认关闭）；WebDAV 密码只在服务端保存，接口只返回是否已设置
 - 选片规则与 InkTime 一致：按目标显示日期的月日找“历史上的今天”候选；没有候选就逐日回溯最多 365 天；候选不足 5 张时用同月日其余高分照片补齐；先随机选 5 张，再随机 1 张；整年都没有超阈值照片时回退到全局回忆分最高者
-- AI 裁剪：先按 InkTime 方案把照片区域铺满裁剪为 480×700；把“原图 + 裁剪图”拼图发给视觉模型复查，只拦截“大问题”（人物只剩半张脸/半个头、主要人物被裁掉、主体被严重切断等），不要求人物居中；首次不通过时按 AI 返回的归一化裁剪框重裁，再复查一次；仍不通过就放弃这张照片并继续从剩余合格照片补选
+- 取景：按 Spectra 6 v2 规格，480×700 铺满裁切（cover，1×），固定取景中心 (0.49, 0.52)，Lanczos 缩到 480×700；上传手机照片先按 EXIF 转正。默认关闭 AI 裁剪；开启“AI 裁剪复检”后才会把原图+裁剪拼图发视觉模型并允许重裁一次
 - 成品布局：480×700 照片区域 + 底部 100px 文案/拍摄日期/地点；与 InkTime 的排版一致，但底部文字使用实色，不参与抖动
-- 6 色成片：实测 Waveshare 7.3" Spectra 6 调色板，OKLab 匹配、Burkes 初始误差扩散、DBS 精修（观看距离默认 100cm）；输出 Waveshare E6 4bpp，192,000 字节，每字节两个像素，高 4 位在前；黑/白/黄/红/蓝/绿索引为 0/1/2/3/5/6
+- 6 色成片：实测 Waveshare 7.3" Spectra 6 v2 调色板，OKLab 最近色匹配；Sierra 误差扩散（serpentine），固定曝光 0.05EV、饱和度 0.96、阴影 0.16、高光 0.14、tone 0.08、gamut 0.45、anchor/snap；轻 DBS（观看距离 50cm、127ppi、4 passes）。输出 Waveshare E6 4bpp，192,000 字节，每字节两个像素，高 4 位在前；黑/白/黄/红/蓝/绿索引为 0/1/2/3/5/6
 - 去重：完全相同的文件只分析主记录；连拍相似组按“拍摄时间 ≤3 秒 + 感知哈希相近”分组，所有组员参与分析，但相框选片每组只保留美观分/清晰度/回忆分最佳的一张代表
 - 文件：坚果云数据目录下每天一个 `<YYYY-MM-DD>.bin`（日期是准备显示这张照片的日期）；程序只维护日期文件，不创建、不检查留白文件
 - 展示去重：自动补齐、每日选片和手动重新选片后都立即把选中的照片标记为“已展示”（照片详情、图库与筛选可见）；启动时按 `frame_outputs` 回填旧日期的展示状态。后续选片优先只用未展示照片；选片会按目标月日回溯最多 365 天，所有相册的未展示候选都不可用时才允许回退到已展示照片。手动重新选片时，旧照片若不再被任何其他日期使用则改为“未展示”，若仍被其他日期占用则保持“已展示”
@@ -296,7 +307,7 @@ systemctl status inkpick.service
 - “立即补齐未来 30 天”：手动执行与每日相同的过期清理 + 缺失补齐流程
 - 选片只使用已分析完成（`status=analyzed`）、有拍摄日期且回忆分非空的照片；截图文件名会被排除
 - WebDAV 应用密码不是坚果云登录密码：在坚果云网页“账户信息 → 安全选项 → 第三方应用管理”生成；WebDAV 地址默认 `https://dav.jianguoyun.com/dav/`，数据目录示例 `/InkPick`
-- 说明：首次完整生成 30 天会调用 30 次左右 AI 裁剪校验和 DBS，耗时较长；选片、裁剪、抖动全部在服务端完成，不占 ESP32 算力
+- 说明：首次完整生成 30 天会执行 30 天左右的 Sierra+DBS 抖动；AI 裁剪默认关闭，只有启用后才会额外调用视觉模型。选片、裁剪、抖动全部在服务端完成，不占 ESP32 算力
 - 相关实现：`inkframe.py`（选片/裁剪/布局/抖动/调度）、`webdav.py`、`scripts/inkframe_selftest.py`
 
 ### 重复与连拍去重
@@ -322,6 +333,15 @@ systemctl status inkpick.service
 - 数据表与占用空间
 - 系统：应用版本、Python、平台、主机名、CPU、内存、`/data` 与相册盘剩余空间、运行时长、目录与日志路径
 - “重新检测”按钮
+
+### 数据库备份与恢复（坚果云）
+- 入口：“数据库与系统页”的“数据库备份与恢复（坚果云）”；复用电子相框里配置的坚果云 WebDAV 账号/应用密码
+- 备份格式：`pg_dump --format=custom` 的 `inkpick-database.dump` + `inkpick-database.json`；元数据含 PostgreSQL 版本、InkPick 版本、数据库名/大小、表数量、备份大小和 SHA-256；固定覆盖这两个文件，不保留历史版本
+- 备份周期：`backup.interval_days` 默认 10 天；`backup.enabled` 默认关闭；支持“立即备份”，自动备份由后台线程按最后成功时间判断，失败至少间隔 1 小时再重试
+- 恢复：页面显示云端与本机 PostgreSQL/InkPick 版本和数据库内容；选中云端备份后点“恢复”，二次确认；服务端校验 SHA-256；有分析任务运行时拒绝恢复
+- 恢复方式：`pg_restore --clean --if-exists --single-transaction` 覆盖当前数据库；恢复后重新执行兼容建表迁移并刷新人脸索引；建议恢复前先点“立即备份”
+- 运行环境需要 PostgreSQL 16 客户端（镜像已安装 `/usr/bin/pg_dump` 与 `/usr/bin/pg_restore`）
+- 备份文件包含数据库全部内容（包括设置中的 WebDAV/API 凭据），请确认坚果云账号安全
 
 ### 日志
 - **简洁模式（默认）**：显示整理后的中文运行事件，隐藏时间戳后的级别/模块名与错误堆栈；适合日常查看
@@ -364,16 +384,16 @@ systemctl status inkpick.service
    - GPS 距常驻地超过 `home_radius_km`：`memory_score += travel_bonus`（封顶 100）
 6. **写入 `photos` 表**（PostgreSQL，每张成功即提交），失败更新 `status='failed'`、`attempts+1`、`error`
 
-与原项目差异：数据库改为 PostgreSQL；可挂载多个相册；支持任务队列/取消/进度/调度；记录每个任务的日志；图片元数据保留原始 JSON 字段；增加了站点级筛选/编辑/导出；新增可选的本地人脸识别、人物/标签/关系、人脸管理页与打分上下文；新增电子相框选片、AI 裁剪复检、6 色抖动与 `.bin` 输出、坚果云 WebDAV 每日补齐；`used_at` 等 ESP32 相关字段不再需要。
+与原项目差异：数据库改为 PostgreSQL；可挂载多个相册；支持任务队列/取消/进度/调度；记录每个任务的日志；图片元数据保留原始 JSON 字段；增加了站点级筛选/编辑/导出；新增可选的本地人脸识别、人物/标签/关系、人脸管理页与打分上下文；新增电子相框选片、可选 AI 裁剪复检、Spectra v2 Sierra+DBS 抖动与 `.bin` 输出、坚果云 WebDAV 每日补齐、扣分审核、数据库备份恢复；`used_at` 等 ESP32 相关字段不再需要。
 
 ## 数据保存
 
 ### 表结构（节选）
 
-- `settings(key, value jsonb, updated_at)`：分区配置（analysis / scoring / scan / schedule / face / photo_frame / prompts / general）
+- `settings(key, value jsonb, updated_at)`：分区配置（analysis / scoring / scan / schedule / face / photo_frame / backup / prompts / general）
 - `channels`：模型渠道（name、provider、base_url、api_key、model_name、priority、enabled、timeout_sec、temperature_main、temperature_side、extra_headers、extra_body、**availability**、note）；`availability` 是 `[{days:[1..7], start:"HH:MM", end:"HH:MM"}]` 列表
 - `albums`：相册（name、path、enabled、recursive、skip_screenshots、extensions、last_scan_at、last_scan_found）
-- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`，相框展示标记 `frame_displayed`、`frame_displayed_at`，去重字段 `content_hash`、`perceptual_hash`、`sharpness`、`capture_ts`、`duplicate_of`、`burst_group`；`status` 可为 pending/analyzed/failed/duplicate）
+- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`，相框展示标记 `frame_displayed`、`frame_displayed_at`，去重字段 `content_hash`、`perceptual_hash`、`sharpness`、`capture_ts`、`duplicate_of`、`burst_group`，人工审核字段 `family_penalty`（20/0）、`review_status`（none/pending/approved/discarded）、`reviewed_at`；`status` 可为 pending/analyzed/failed/duplicate）
 - `persons`：人物（name、tags jsonb、note、cover_face_id）
 - `faces`：检测到的人脸（photo_id、person_id、bbox 归一化坐标、det_score、quality、embedding jsonb 512 维、thumb_name、source_width/source_height）；`person_id` 为空表示未分组
 - `person_relations`：人物关系（person_id、related_person_id、relation、note，方向为 A 是 B 的 relation）
@@ -381,6 +401,7 @@ systemctl status inkpick.service
 - `job_logs`：任务日志（job_id、ts、level、message）
 - `frame_outputs`：每个展示日期的成品（display_date、photo_id、photo_path、selection_json、crop_json、ai_json、bin_path、preview_path、bin_size、webdav_path、status、uploaded_at）；`photo_id` 在照片删除后置空，历史成品仍保留
 - `frame_state`：电子相框调度状态（最近成功日期、最近尝试时间、最近错误与摘要）
+- `photo_review_history`：扣分审核处理历史（action、trigger_photo_id、trigger_filename、affected_count、details JSON、created_at、undone_at），撤销时按 details 恢复分数与待审核状态
 - `photos` 的唯一键是 `(album_id, path)`；删除相册会级联删除该相册的照片记录。
 
 ### 持久化卷
@@ -390,11 +411,16 @@ systemctl status inkpick.service
 
 备份数据库：
 
+- 推荐使用“数据库与系统 → 数据库备份与恢复（坚果云）”：会生成 custom-format dump + 版本元数据、校验 SHA-256，并支持页面恢复；默认周期 10 天，自动备份默认关闭。
+- 手工应急备份可执行：
+
 ```bash
 docker exec inkpick-db pg_dump -U inkpick inkpick > inkpick-backup.sql
 # 恢复
 cat inkpick-backup.sql | docker exec -i inkpick-db psql -U inkpick inkpick
 ```
+
+> 应用内恢复会先检查当前没有运行中的分析任务；恢复期间不要同时执行分析。恢复后页面刷新，应用会重新执行数据库兼容建表。
 
 导出分析结果为 CSV：图库页“导出当前筛选为 CSV”，或直接请求：
 
@@ -413,7 +439,7 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | GET | `/healthz` | 健康检查（含 DB 连通性，200/503） |
 | GET | `/api/overview` | 概览统计、任务、数据库状态、调度 |
 | GET | `/api/settings`、`/api/defaults` | 当前设置 / 内置默认与内置服务商 |
-| PUT | `/api/settings/<section>` | 保存 analysis / scoring / scan / schedule / face / photo_frame / prompts / general（支持局部字段，未传字段保持当前值）；photo_frame 的 `webdav_password` 留空保持原密码 |
+| PUT | `/api/settings/<section>` | 保存 analysis / scoring / scan / schedule / face / photo_frame / backup / prompts / general（支持局部字段，未传字段保持当前值）；photo_frame 的 `webdav_password` 留空保持原密码 |
 | POST | `/api/settings/<section>/reset` | 重置某分区为默认 |
 | GET/POST | `/api/channels` | 渠道列表 / 新建（`api_key` 不回显） |
 | PUT/DELETE | `/api/channels/<id>` | 修改 / 删除（留空 `api_key` 保持原值，`clear_api_key:true` 清空） |
@@ -457,6 +483,13 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | GET | `/api/photos/<id>/thumbnail?w=480` | 缩略图（缓存） |
 | GET | `/api/photos/export` | 导出 CSV（支持相同筛选参数） |
 | GET | `/api/db/status` | 数据库连通性与统计 |
+| GET | `/api/database/backups` | 云端备份列表（含 PG/InkPick 版本、数据库内容、dump 是否存在）、本地数据库版本、备份设置与最近状态 |
+| POST | `/api/database/backups/run` | 立即备份数据库到坚果云（后台执行，返回 202）；需配置电子相框的坚果云 WebDAV |
+| POST | `/api/database/backups/restore` | `{"confirm":true,"meta_name":"...","dump_name":"..."}` 校验 SHA-256 后用 pg_restore 覆盖当前数据库 |
+| GET | `/api/photo-reviews?after_id=&limit=` | 待审核扣分照片列表（ID 升序、游标分页）与总数 |
+| POST | `/api/photo-reviews/<id>/action` | `{"action":"discard"|"discard_above"|"approve"}` 处理审核；approve 恢复 20 分 |
+| GET | `/api/photo-reviews/history` | 审核处理历史 |
+| POST | `/api/photo-reviews/history/<id>/undo` | 撤销一条审核处理历史 |
 | GET | `/api/system` | 运行环境与磁盘 |
 | GET | `/api/logs?lines=300&mode=simple` | 应用日志尾部；`mode=simple` 默认返回整理后的中文事件，`mode=debug` 返回原始日志；`/api/logs/download` 下载原始日志文件 |
 
@@ -520,7 +553,7 @@ curl http://localhost:8765/api/jobs/1
 - **模型下载慢 / 下载不了**：默认已改用 `https://hf-mirror.com` 加速，可在“模型下载加速地址”改成其他 HF 兼容镜像；也可以在“模型下载代理”填 `http://host.docker.internal:7890`（改为你本机代理的端口），两者可同时使用。点击人脸设置里的“下载模型”会手动开始并显示进度/速度；不需要先启用人脸识别。加速地址留空则下载 GitHub 官方 zip；镜像/官方源文件都来自 InsightFace 上游。
 - **想强制重新下载模型**：先清理 `/data/models/insightface/models/<模型包>`，再点击“下载模型”或重新启用识别。已有完整模型文件时不会重复下载。
 - **电子相框选不了片 / 30 天没有新文件**：确认“电子相框”已开启、WebDAV 账号/应用密码/目录正确，并至少有一张已分析完成、带拍摄日期且回忆分高于阈值的照片；看页面顶部状态或日志中的 `电子相框` 事件。
-- **电子相框的 AI 裁剪校验失败**：裁剪校验使用“模型渠道”中启用的视觉模型；如果所有渠道都不可用，该日期会失败并保留云端旧文件。可以先在“模型渠道”测试一个支持图片输入的模型，再点“重新选片”。
+- **电子相框的 AI 裁剪校验失败**：AI 裁剪默认关闭；只有勾选“AI 裁剪复检”后才会使用“模型渠道”中启用的视觉模型。如果所有渠道都不可用，该日期会失败并保留云端旧文件；可以先在“模型渠道”测试一个支持图片输入的模型，或关闭 AI 裁剪后重新选片。
 - **坚果云 407/401 / WebDAV 连接失败**：账号要填登录邮箱，密码必须是“第三方应用管理”生成的应用密码，不是登录密码；WebDAV 地址通常是 `https://dav.jianguoyun.com/dav/`，数据目录填已有或允许创建的路径。
 - **`.bin` 文件名/日期怎么理解**：文件名是准备在相框上显示这张照片的日期（如 `2026-12-27.bin`），不是拍摄日期；底部文字中的日期才是拍摄日期。
 - **日志看不懂**：日志页默认“简洁模式”已经隐藏堆栈；需要排查时打开“调试模式”，或下载原始日志。
@@ -561,13 +594,13 @@ python scripts/e2e_test.py --base http://localhost:8765 \
 docker run --rm --entrypoint python ghcr.io/o0liushui0o/inkpick:latest /app/scripts/inkframe_selftest.py
 ```
 
-`inkframe_selftest.py` 当前共 35 项，覆盖选片规则、阈值/回溯/兜底、裁剪框、4bpp 编解码、6 色抖动、AI 重裁/放弃、扫描签名（SHA-256/dHash/清晰度/拍摄时间）、连拍代表选择，以及 AI 可用时段解析（含跨午夜、周末全天与星期/时间边界）。
+`inkframe_selftest.py` 当前共 36 项，覆盖选片规则、阈值/回溯/兜底、Spectra v2 固定中心裁剪、4bpp 编解码、6 色抖动、可选 AI 重裁/放弃、扫描签名（SHA-256/dHash/清晰度/拍摄时间）、连拍代表选择，以及 AI 可用时段解析（含跨午夜、周末全天与星期/时间边界）。
 
 Windows 上宿主机的 `docker` 可能由 `~/.local/bin/docker.cmd` 提供，可加 `--docker "C:\Users\<你>\.local\bin\docker.cmd"`（脚本用它停/启 `inkpick-db` 验证数据库断连检测）。
 
 > Windows Git Bash 下 `$(pwd)` 得到的是 `/c/...`，本机 Docker 包装器不会转换这种路径；绑定挂载请直接写 `C:/Users/...`。脚本内的 `--albums-host` 仍是宿主机路径。
 
-测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、**完全重复文件不分析/状态关联、连拍分组、相框每组只选最佳代表、启动回填旧日期已展示状态、手动重新选片标记新照片并正确释放旧照片、无家人/亲属标签的人脸照片封顶 55、相册人脸识别优先队列、推理线程数设置与上限校验、无任务时释放人脸模型并保持释放**、电子相框 WebDAV 密码掩码与保留、未来 30 天生成、4bpp 字节数与调色板、过期清理、不创建留白文件、AI 可用时段与手动覆盖、人物关系上下文、日志最新在前、全类型任务进度、自动调度、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **233** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
+测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、**完全重复文件不分析/状态关联、连拍分组、相框每组只选最佳代表、启动回填旧日期已展示状态、手动重新选片标记新照片并正确释放旧照片、无家人/亲属标签的人脸照片封顶 55、相册人脸识别优先队列、扣分审核的弃片/以上全弃片/优质片 +20/历史撤销、坚果云数据库备份/版本元数据/恢复、推理线程数设置与上限校验、无任务时释放人脸模型并保持释放**、电子相框 WebDAV 密码掩码与保留、未来 30 天生成、4bpp 字节数与调色板、过期清理、不创建留白文件、AI 可用时段与手动覆盖、人物关系上下文、日志最新在前、全类型任务进度、自动调度、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **254** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
 
 ```bash
 docker rm -f inkpick-mock-vlm inkpick-mock-webdav

@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS photos (
     capture_ts DOUBLE PRECISION,
     duplicate_of BIGINT,
     burst_group TEXT,
+    family_penalty INTEGER NOT NULL DEFAULT 0,
+    review_status TEXT NOT NULL DEFAULT 'none',
+    reviewed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (album_id, path)
@@ -130,7 +133,11 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS sharpness DOUBLE PRECISION;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS capture_ts DOUBLE PRECISION;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS duplicate_of BIGINT;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS burst_group TEXT;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS family_penalty INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
+CREATE INDEX IF NOT EXISTS idx_photos_review_status ON photos(review_status, id);
 CREATE INDEX IF NOT EXISTS idx_photos_frame_displayed ON photos(frame_displayed);
 CREATE INDEX IF NOT EXISTS idx_photos_content_hash ON photos(content_hash);
 CREATE INDEX IF NOT EXISTS idx_photos_duplicate_of ON photos(duplicate_of);
@@ -229,11 +236,29 @@ CREATE TABLE IF NOT EXISTS frame_state (
     value JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS photo_review_history (
+    id BIGSERIAL PRIMARY KEY,
+    action TEXT NOT NULL,
+    trigger_photo_id BIGINT,
+    trigger_filename TEXT,
+    affected_count INTEGER NOT NULL DEFAULT 0,
+    details JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    undone_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_photo_review_history_created ON photo_review_history(id DESC);
 """
 
 _settings_lock = threading.RLock()
 _SCHEMA_LOCK = threading.Lock()
 _schema_ready = False
+
+
+def reset_schema_cache() -> None:
+    global _schema_ready
+    with _SCHEMA_LOCK:
+        _schema_ready = False
 
 
 def connect():
@@ -640,7 +665,7 @@ def db_status() -> dict:
             cur.execute("SELECT pg_database_size(current_database()) AS size")
             size = cur.fetchone()["size"]
             counts: dict = {}
-            for table in ("albums", "channels", "photos", "jobs", "settings", "job_logs"):
+            for table in ("albums", "channels", "photos", "persons", "faces", "jobs", "settings", "job_logs", "photo_review_history"):
                 cur.execute(f"SELECT COUNT(*) AS n FROM {table}")
                 counts[table] = cur.fetchone()["n"]
             for st in ("analyzed", "pending", "failed"):

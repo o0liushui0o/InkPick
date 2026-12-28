@@ -36,6 +36,7 @@ from psycopg2.extras import Json, RealDictCursor
 from werkzeug.exceptions import HTTPException
 
 import analyzer
+import backup
 import config
 import db
 import defaults
@@ -142,6 +143,13 @@ def _bootstrap() -> None:
         scheduler.start()
         faces.manager.start()
         inkframe.manager.start()
+        backup.manager.start()
+        try:
+            review_backfill = faces.reconcile_family_review()
+            if review_backfill:
+                logger.info("family review queue backfilled: %s photos", review_backfill)
+        except Exception:
+            logger.exception("family review backfill failed")
         logger.info("job manager, scheduler and face manager started")
         logger.info("电子相框选片服务已启动")
     logger.info("InkPick %s started (%s)", config.APP_VERSION, config.ALBUMS_DIR)
@@ -416,6 +424,13 @@ def api_settings_put(section: str):
         if section == "schedule":
             current = db.get_settings().get("schedule", {})
             for k in ("last_incremental_at", "last_daily_full_date"):
+                value[k] = current.get(k)
+        if section == "backup":
+            current = db.get_settings().get("backup", {})
+            for k in (
+                "last_backup_at", "last_backup_attempt_at", "last_backup_status",
+                "last_backup_error", "last_backup_size",
+            ):
                 value[k] = current.get(k)
         saved = db.save_setting_section(section, value)
         if section == "photo_frame":
@@ -901,6 +916,158 @@ def api_albums_analyze(aid: int):
         options["allow_outside_window"] = True
     job_id = job_manager.enqueue("album", [aid], options)
     return jsonify(job_id=job_id)
+
+
+@app.get("/api/photo-reviews")
+def api_photo_reviews():
+    try:
+        after_id = int(request.args.get("after_id") or 0)
+    except Exception:
+        after_id = 0
+    try:
+        limit = max(1, min(50, int(request.args.get("limit") or 10)))
+    except Exception:
+        limit = 10
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM photos WHERE status='analyzed' AND duplicate_of IS NULL "
+            "AND review_status='pending' AND family_penalty >= 20"
+        )
+        total = int(cur.fetchone()["n"] or 0)
+        cur.execute(
+            "SELECT id, filename, album_id, width, height, memory_score, family_penalty, review_status "
+            "FROM photos WHERE status='analyzed' AND duplicate_of IS NULL "
+            "AND review_status='pending' AND family_penalty >= 20 AND id > %s "
+            "ORDER BY id ASC LIMIT %s",
+            (after_id, limit),
+        )
+        items = [dict(r) for r in cur.fetchall()]
+    next_after_id = int(items[-1]["id"]) if items else after_id
+    return jsonify(items=items, total=total, next_after_id=next_after_id,
+                   has_more=bool(items and next_after_id < (items[-1]["id"] + 1)) and len(items) == limit)
+
+
+@app.post("/api/photo-reviews/<int:pid>/action")
+def api_photo_review_action(pid: int):
+    body = _body()
+    action = str(body.get("action") or "").strip()
+    if action not in ("discard", "discard_above", "approve"):
+        return _bad("不支持的审核动作")
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, filename, memory_score, review_status, family_penalty FROM photos "
+            "WHERE id=%s FOR UPDATE",
+            (pid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return _bad("照片不存在", 404)
+        if row["review_status"] != "pending" or int(row["family_penalty"] or 0) < 20:
+            return _bad("该照片已经不在待审核队列中", 409)
+        if action == "discard_above":
+            cur.execute(
+                "SELECT id, filename, memory_score, review_status, reviewed_at FROM photos "
+                "WHERE status='analyzed' AND duplicate_of IS NULL AND review_status='pending' "
+                "AND family_penalty >= 20 AND id <= %s ORDER BY id ASC FOR UPDATE",
+                (pid,),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(row)]
+        details = []
+        before_status = "pending"
+        for item in rows:
+            before_score = item.get("memory_score")
+            after_score = before_score
+            after_status = "discarded"
+            if action == "approve":
+                after_score = min(100.0, float(before_score or 0.0) + 20.0)
+                after_status = "approved"
+            details.append({
+                "id": int(item["id"]),
+                "filename": item.get("filename"),
+                "memory_score_before": before_score,
+                "memory_score_after": after_score,
+                "review_status_before": before_status,
+                "review_status_after": after_status,
+            })
+        ids = [int(item["id"]) for item in rows]
+        if action == "approve":
+            cur.execute(
+                "UPDATE photos SET memory_score=LEAST(100.0, COALESCE(memory_score,0)+20.0), "
+                "review_status='approved', reviewed_at=now(), updated_at=now() "
+                "WHERE id = ANY(%s) AND review_status='pending'",
+                (ids,),
+            )
+        else:
+            cur.execute(
+                "UPDATE photos SET review_status='discarded', reviewed_at=now(), updated_at=now() "
+                "WHERE id = ANY(%s) AND review_status='pending'",
+                (ids,),
+            )
+        cur.execute(
+            "INSERT INTO photo_review_history(action, trigger_photo_id, trigger_filename, affected_count, details) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (action, pid, row.get("filename"), len(ids), Json(details)),
+        )
+        history_id = int(cur.fetchone()["id"])
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM photos WHERE status='analyzed' AND duplicate_of IS NULL "
+            "AND review_status='pending' AND family_penalty >= 20"
+        )
+        total = int(cur.fetchone()["n"] or 0)
+    return jsonify(ok=True, action=action, affected_count=len(ids), review_total=total,
+                   history_id=history_id, ids=ids)
+
+
+@app.get("/api/photo-reviews/history")
+def api_photo_review_history():
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, action, trigger_photo_id, trigger_filename, affected_count, created_at, undone_at "
+            "FROM photo_review_history ORDER BY id DESC LIMIT 200"
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+    return jsonify(items=rows)
+
+
+@app.post("/api/photo-reviews/history/<int:hid>/undo")
+def api_photo_review_undo(hid: int):
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, details, undone_at FROM photo_review_history WHERE id=%s FOR UPDATE",
+            (hid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return _bad("处理记录不存在", 404)
+        if row.get("undone_at"):
+            return _bad("这条处理记录已经撤销过", 409)
+        details = row.get("details") or []
+        restored = 0
+        for item in details:
+            try:
+                photo_id = int(item.get("id"))
+            except Exception:
+                continue
+            before_score = item.get("memory_score_before")
+            cur.execute(
+                "UPDATE photos SET memory_score=%s, review_status='pending', reviewed_at=NULL, "
+                "updated_at=now() WHERE id=%s",
+                (before_score, photo_id),
+            )
+            restored += int(cur.rowcount or 0)
+        cur.execute("UPDATE photo_review_history SET undone_at=now() WHERE id=%s", (hid,))
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM photos WHERE status='analyzed' AND duplicate_of IS NULL "
+            "AND review_status='pending' AND family_penalty >= 20"
+        )
+        total = int(cur.fetchone()["n"] or 0)
+    return jsonify(ok=True, restored=restored, review_total=total)
 
 
 @app.post("/api/albums/<int:aid>/face")
@@ -1830,6 +1997,45 @@ def api_overview():
         next_incremental_at=next_incremental,
         scheduler_tick_seconds=config.SCHEDULER_TICK_SECONDS,
     )
+
+
+@app.get("/api/database/backups")
+def api_database_backups():
+    try:
+        return jsonify(backup.describe())
+    except Exception as exc:
+        return jsonify({
+            "configured": False,
+            "cloud": {"items": [], "error": str(exc)},
+            "error": str(exc),
+        }), 200
+
+
+@app.post("/api/database/backups/run")
+def api_database_backup_run():
+    settings = db.get_settings()
+    if not backup._webdav_configured(settings):  # noqa: SLF001 - same module state
+        return _bad("请先在“电子相框”配置坚果云 WebDAV 账号和应用密码", 409)
+    if not backup.manager.trigger_backup():
+        return _bad("备份或恢复正在运行，请稍候", 409)
+    return jsonify(ok=True, started=True, in_progress=True), 202
+
+
+@app.post("/api/database/backups/restore")
+def api_database_backup_restore():
+    body = _body()
+    if not bool(body.get("confirm")):
+        return _bad("恢复数据库需要明确确认")
+    meta_name = str(body.get("meta_name") or backup.META_NAME)
+    dump_name = str(body.get("dump_name") or backup.DUMP_NAME)
+    try:
+        result = backup.manager.restore(meta_name, dump_name)
+    except backup.BackupError as exc:
+        return _bad(str(exc))
+    except Exception as exc:
+        logger.exception("database restore failed")
+        return _bad(f"恢复失败：{exc}", 500)
+    return jsonify(result)
 
 
 @app.get("/api/db/status")

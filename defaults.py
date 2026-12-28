@@ -90,9 +90,20 @@ DEFAULT_SETTINGS: dict = {
         "webdav_username": "",
         "webdav_password": "",
         "webdav_directory": "/InkPick",
-        "viewing_distance_cm": 100,
+        "viewing_distance_cm": 50,
         "dither_dbs": True,
+        "ai_crop_check": False,
         "font_path": "",
+    },
+    "backup": {
+        "enabled": False,
+        "interval_days": 10,
+        "webdav_directory": "/InkPick/backup",
+        "last_backup_at": None,
+        "last_backup_attempt_at": None,
+        "last_backup_status": "never",
+        "last_backup_error": "",
+        "last_backup_size": 0,
     },
     "general": {
         "app_title": "InkPick · 墨选",
@@ -110,6 +121,7 @@ SCHEDULE_USER_KEYS = [
 
 SECTION_KEYS = {key: list(value.keys()) for key, value in DEFAULT_SETTINGS.items()}
 SECTION_KEYS["schedule"] = SCHEDULE_USER_KEYS
+SECTION_KEYS["backup"] = ["enabled", "interval_days", "webdav_directory"]
 
 # 数值边界（键: (min, max)）
 NUMERIC_BOUNDS = {
@@ -150,6 +162,7 @@ NUMERIC_BOUNDS = {
     "candidate_count": (1, 20),
     "days_ahead": (1, 60),
     "viewing_distance_cm": (20, 500),
+    "interval_days": (1, 365),
 }
 
 # 人脸模型包（首次启用时会下载到 /data/models/insightface，需联网）

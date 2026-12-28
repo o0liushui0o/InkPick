@@ -499,3 +499,63 @@ details summary:hover { color: var(--accent); }
   .kv-grid, .stat-mini-grid, .exif-grid { grid-template-columns: 1fr; }
   .album-actions { justify-content: flex-start; }
 }
+
+/* ---------- penalty review ---------- */
+.review-top {
+  max-width: 720px;
+  margin: 0 auto 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.review-top h3 { margin: 0; font-size: 18px; }
+.review-feed { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.review-card {
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.review-card img {
+  display: block;
+  width: 100%;
+  max-height: 78vh;
+  object-fit: contain;
+  background: #05040a;
+  cursor: zoom-in;
+}
+.review-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+}
+.review-actions .btn {
+  min-height: 38px;
+  border: 0;
+  font-weight: 700;
+  color: #1d1704;
+}
+.review-actions .review-discard { background: #f2c94c; }
+.review-actions .review-above { background: #eb5757; color: #fff; }
+.review-actions .review-approve { background: #27ae60; color: #fff; }
+.review-actions .btn:hover { filter: brightness(1.07); color: #1d1704; }
+.review-actions .review-above:hover, .review-actions .review-approve:hover { color: #fff; }
+.review-history-list { display: flex; flex-direction: column; gap: 8px; }
+.review-history-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+.review-history-row .muted { display: block; margin-top: 4px; }
+@media (max-width: 560px) {
+  .review-actions { gap: 6px; padding: 8px; }
+  .review-actions .btn { padding: 8px 4px; font-size: 12px; }
+  .review-history-row { align-items: flex-start; }
+}
