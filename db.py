@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS photos (
     family_penalty INTEGER NOT NULL DEFAULT 0,
     review_status TEXT NOT NULL DEFAULT 'none',
     reviewed_at TIMESTAMPTZ,
+    frame_selection_status TEXT NOT NULL DEFAULT 'pending',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (album_id, path)
@@ -136,8 +137,10 @@ ALTER TABLE photos ADD COLUMN IF NOT EXISTS burst_group TEXT;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS family_penalty INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS frame_selection_status TEXT NOT NULL DEFAULT 'pending';
 CREATE INDEX IF NOT EXISTS idx_photos_face_status ON photos(face_status);
 CREATE INDEX IF NOT EXISTS idx_photos_review_status ON photos(review_status, id);
+CREATE INDEX IF NOT EXISTS idx_photos_frame_selection ON photos(frame_selection_status, id);
 CREATE INDEX IF NOT EXISTS idx_photos_frame_displayed ON photos(frame_displayed);
 CREATE INDEX IF NOT EXISTS idx_photos_content_hash ON photos(content_hash);
 CREATE INDEX IF NOT EXISTS idx_photos_duplicate_of ON photos(duplicate_of);
@@ -248,6 +251,18 @@ CREATE TABLE IF NOT EXISTS photo_review_history (
     undone_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_photo_review_history_created ON photo_review_history(id DESC);
+
+CREATE TABLE IF NOT EXISTS frame_selection_history (
+    id BIGSERIAL PRIMARY KEY,
+    action TEXT NOT NULL,
+    trigger_photo_id BIGINT,
+    trigger_filename TEXT,
+    affected_count INTEGER NOT NULL DEFAULT 0,
+    details JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    undone_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_frame_selection_history_created ON frame_selection_history(id DESC);
 """
 
 _settings_lock = threading.RLock()
@@ -486,17 +501,46 @@ def list_frame_candidates() -> list[dict]:
                    caption, side_caption, type, exif_date, exif_city,
                    exif_gps_lat, exif_gps_lon, exif_datetime, width, height,
                    sharpness, burst_group, face_count,
-                   frame_displayed, frame_displayed_at
+                   frame_displayed, frame_displayed_at, frame_selection_status
             FROM photos
             WHERE status = 'analyzed' AND memory_score IS NOT NULL
               AND duplicate_of IS NULL
               AND exif_date IS NOT NULL AND exif_date <> ''
+              AND frame_selection_status = 'approved'
               AND lower(path) NOT LIKE '%screenshot%'
               AND lower(filename) NOT LIKE '%screenshot%'
             ORDER BY memory_score DESC, id
             """
         )
         return [dict(r) for r in cur.fetchall()]
+
+
+def list_frame_selection_candidates(threshold: float, after_id: int = 0, limit: int = 10) -> tuple[list[dict], int]:
+    """High-scoring photos waiting for manual frame approval."""
+    ensure_schema()
+    with conn() as c:
+        cur = _cur(c)
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM photos "
+            "WHERE status='analyzed' AND memory_score IS NOT NULL AND memory_score > %s "
+            "AND duplicate_of IS NULL AND exif_date IS NOT NULL AND exif_date <> '' "
+            "AND frame_selection_status='pending' "
+            "AND lower(path) NOT LIKE '%%screenshot%%' AND lower(filename) NOT LIKE '%%screenshot%%'",
+            (float(threshold),),
+        )
+        total = int(cur.fetchone()["n"] or 0)
+        cur.execute(
+            "SELECT id, filename, album_id, width, height, memory_score, frame_selection_status, "
+            "exif_date, beauty_score, frame_displayed "
+            "FROM photos WHERE status='analyzed' AND memory_score IS NOT NULL AND memory_score > %s "
+            "AND duplicate_of IS NULL AND exif_date IS NOT NULL AND exif_date <> '' "
+            "AND frame_selection_status='pending' "
+            "AND lower(path) NOT LIKE '%%screenshot%%' AND lower(filename) NOT LIKE '%%screenshot%%' "
+            "AND id > %s ORDER BY id ASC LIMIT %s",
+            (float(threshold), int(after_id), int(limit)),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+    return rows, total
 
 
 def mark_frame_displayed(photo_id: int) -> None:
@@ -665,7 +709,7 @@ def db_status() -> dict:
             cur.execute("SELECT pg_database_size(current_database()) AS size")
             size = cur.fetchone()["size"]
             counts: dict = {}
-            for table in ("albums", "channels", "photos", "persons", "faces", "jobs", "settings", "job_logs", "photo_review_history"):
+            for table in ("albums", "channels", "photos", "persons", "faces", "jobs", "settings", "job_logs", "photo_review_history", "frame_selection_history"):
                 cur.execute(f"SELECT COUNT(*) AS n FROM {table}")
                 counts[table] = cur.fetchone()["n"]
             for st in ("analyzed", "pending", "failed"):

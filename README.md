@@ -8,7 +8,7 @@
 - 数据库：PostgreSQL 16（容器 `inkpick-db`），由 `docker-compose.yml` 一并部署
 - 许可证：MIT（见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）
 
-> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重；1.7.1 起自动/手动选中的照片都会立即标记已展示，并在启动时回填旧日期状态；1.7.2 起相册扫描分批提交、可取消并优化大图解码；1.8.0 起人脸自动聚合、小脸组折叠、相册人脸识别按钮与分析任务队列序号；1.8.1 起人脸推理线程可调（默认2）、无任务时自动释放人脸模型；1.9.0 起电子相框改用 Spectra 6 v2（Sierra + 轻 DBS）、新增扣分照片人工审核和坚果云数据库备份/恢复。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
+> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重；1.7.1 起自动/手动选中的照片都会立即标记已展示，并在启动时回填旧日期状态；1.7.2 起相册扫描分批提交、可取消并优化大图解码；1.8.0 起人脸自动聚合、小脸组折叠、相册人脸识别按钮与分析任务队列序号；1.8.1 起人脸推理线程可调（默认2）、无任务时自动释放人脸模型；1.9.0 起电子相框改用 Spectra 6 v2（Sierra + 轻 DBS）、新增扣分照片人工审核和坚果云数据库备份/恢复；1.10.0 起电子相框设置收进弹窗、未来 N 天成品默认展示，并新增选片库人工确认门槛。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
 
 ---
 
@@ -32,7 +32,8 @@
 | 数据库与系统 | 连接状态、延迟、PostgreSQL 版本、库名、脱敏连接串、数据库大小、各表数量与占用空间；应用/Python/平台/CPU/内存/磁盘/运行时长/路径/后台调度状态；坚果云数据库备份/版本识别/恢复；`/healthz` 健康检查 |
 | 日志 | 应用日志与任务日志**最新在上**；默认“简洁模式”（把运行事件整理成中文，折叠错误堆栈），可切换“调试模式”查看原始日志与堆栈；下载原始日志；5MB 轮转保留 3 份；任务日志在任务行内查看 |
 | 安全 | 可选控制台密码（`INKPICK_ADMIN_PASSWORD`）；相册路径默认限制在 `/albums` 内；所有相册只读挂载；图片仅通过已入库记录读取 |
-| 电子相框 | 面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；复刻 InkTime“历史上的今天”选片（阈值可改、5 选 1）；**完全重复文件与连拍相似组每组只选一张最佳代表**；Spectra 6 v2 固定取景（中心 0.49/0.52、1× cover，默认不 AI 裁剪）；OKLab 最近色 + Sierra 误差扩散 + 轻 DBS（50cm/127ppi/4 passes）；E6 4bpp `.bin`；坚果云 WebDAV 上传/清理/未来 30 天补齐；控制台 30 天预览与逐日重新选片 |
+| 电子相框 | 面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；复刻 InkTime“历史上的今天”选片（阈值可改、5 选 1）；**完全重复文件与连拍相似组每组只选一张最佳代表**；**控制台默认展示未来 N 天成品，设置收进“电子相框设置”弹窗**；Spectra 6 v2 固定取景（中心 0.49/0.52、1× cover，默认不 AI 裁剪）；OKLab 最近色 + Sierra 误差扩散 + 轻 DBS（50cm/127ppi/4 passes）；E6 4bpp `.bin`；坚果云 WebDAV 上传/清理/未来 30 天补齐；控制台 30 天预览与逐日重新选片 |
+| 选片库 | 回忆分高于相框阈值的照片进入选片库；只有人工“确认”后的照片才参与自动选片；支持“确认 / 以上全部确认 / 移除选片库”，处理历史可撤销；未确认或已移除的照片不会成为相框候选 |
 
 ## 目录结构
 
@@ -115,7 +116,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.9.0"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.10.0"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -155,7 +156,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.9.0`、`1.9` 等（推送 `v1.9.0` 标签时生成）。
+- 版本标签：`1.10.0`、`1.10` 等（推送 `v1.10.0` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -169,7 +170,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.9.0 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.10.0 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
@@ -294,7 +295,9 @@ systemctl status inkpick.service
 
 ### 电子相框
 - 默认关闭。面向 Waveshare 7.3 英寸 6 色 E Ink Spectra 6（480×800）；页面在“输出 → 电子相框”
+- 页面默认先展示“未来 N 天成品”；WebDAV、阈值、候选数、AI 裁剪等设置收进顶部的“电子相框设置”按钮，点击后才打开弹窗，不占用页面主体
 - 设置：启停、回忆分阈值（默认 70，严格大于）、候选照片数（默认 5）、未来覆盖天数（默认 30，含今天）、坚果云 WebDAV 地址/账号/应用密码/数据目录、字体路径、是否启用 AI 裁剪复检（默认关闭）；WebDAV 密码只在服务端保存，接口只返回是否已设置
+- **选片库**：回忆分高于阈值、有拍摄日期、已分析且非重复/非截图的照片进入待确认库；页面按 ID 升序、每批 10 张滚动预加载；卡片只显示缩略图和“确认 / 以上全部确认 / 移除选片库”三个按钮，点击图片打开详情；处理历史支持撤销。`确认` 标记当前照片可参与选片，`以上全部确认` 标记当前及之前所有待确认照片，`移除选片库` 排除当前照片；历史撤销会恢复到待确认。**只有 `frame_selection_status='approved'` 的照片才会被自动选片使用，未确认或已移除都不会选片**；升级后已有照片默认待确认，重新分析或修改回忆分也会回到待确认
 - 选片规则与 InkTime 一致：按目标显示日期的月日找“历史上的今天”候选；没有候选就逐日回溯最多 365 天；候选不足 5 张时用同月日其余高分照片补齐；先随机选 5 张，再随机 1 张；整年都没有超阈值照片时回退到全局回忆分最高者
 - 取景：按 Spectra 6 v2 规格，480×700 铺满裁切（cover，1×），固定取景中心 (0.49, 0.52)，Lanczos 缩到 480×700；上传手机照片先按 EXIF 转正。默认关闭 AI 裁剪；开启“AI 裁剪复检”后才会把原图+裁剪拼图发视觉模型并允许重裁一次
 - 成品布局：480×700 照片区域 + 底部 100px 文案/拍摄日期/地点；与 InkTime 的排版一致，但底部文字使用实色，不参与抖动
@@ -303,9 +306,9 @@ systemctl status inkpick.service
 - 文件：坚果云数据目录下每天一个 `<YYYY-MM-DD>.bin`（日期是准备显示这张照片的日期）；程序只维护日期文件，不创建、不检查留白文件
 - 展示去重：自动补齐、每日选片和手动重新选片后都立即把选中的照片标记为“已展示”（照片详情、图库与筛选可见）；启动时按 `frame_outputs` 回填旧日期的展示状态。后续选片优先只用未展示照片；选片会按目标月日回溯最多 365 天，所有相册的未展示候选都不可用时才允许回退到已展示照片。手动重新选片时，旧照片若不再被任何其他日期使用则改为“未展示”，若仍被其他日期占用则保持“已展示”
 - 每天 0 点（Asia/Shanghai）：先删除数据目录中今天之前的日期文件，再检查今天起未来 30 天；缺失（或字节数不对）的日期自动选片、生成、上传；已有正确尺寸的日期文件跳过
-- 控制台：显示未来 30 天成品预览（最终 6 色效果）、本地/云端状态、选中照片与回忆分；点击预览图可放大查看 480×800 成品；每张卡片有“重新选片”，先保存设置，再重新选片并替换坚果云对应文件；手动重新选片会把新照片标记为已展示，并释放不再被其他日期使用的旧照片；失败时保留云端旧文件
+- 控制台：显示未来 30 天成品预览（最终 6 色效果）、本地/云端状态、选中照片与回忆分；点击预览图可放大查看 480×800 成品；每张卡片有“重新选片”，使用已保存的设置重新选片并替换坚果云对应文件；手动重新选片会把新照片标记为已展示，并释放不再被其他日期使用的旧照片；失败时保留云端旧文件
 - “立即补齐未来 30 天”：手动执行与每日相同的过期清理 + 缺失补齐流程
-- 选片只使用已分析完成（`status=analyzed`）、有拍摄日期且回忆分非空的照片；截图文件名会被排除
+- 选片只使用已分析完成（`status=analyzed`）、有拍摄日期、回忆分非空且**已人工确认进入选片库**的照片；截图文件名会被排除
 - WebDAV 应用密码不是坚果云登录密码：在坚果云网页“账户信息 → 安全选项 → 第三方应用管理”生成；WebDAV 地址默认 `https://dav.jianguoyun.com/dav/`，数据目录示例 `/InkPick`
 - 说明：首次完整生成 30 天会执行 30 天左右的 Sierra+DBS 抖动；AI 裁剪默认关闭，只有启用后才会额外调用视觉模型。选片、裁剪、抖动全部在服务端完成，不占 ESP32 算力
 - 相关实现：`inkframe.py`（选片/裁剪/布局/抖动/调度）、`webdav.py`、`scripts/inkframe_selftest.py`
@@ -393,7 +396,7 @@ systemctl status inkpick.service
 - `settings(key, value jsonb, updated_at)`：分区配置（analysis / scoring / scan / schedule / face / photo_frame / backup / prompts / general）
 - `channels`：模型渠道（name、provider、base_url、api_key、model_name、priority、enabled、timeout_sec、temperature_main、temperature_side、extra_headers、extra_body、**availability**、note）；`availability` 是 `[{days:[1..7], start:"HH:MM", end:"HH:MM"}]` 列表
 - `albums`：相册（name、path、enabled、recursive、skip_screenshots、extensions、last_scan_at、last_scan_found）
-- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`，相框展示标记 `frame_displayed`、`frame_displayed_at`，去重字段 `content_hash`、`perceptual_hash`、`sharpness`、`capture_ts`、`duplicate_of`、`burst_group`，人工审核字段 `family_penalty`（20/0）、`review_status`（none/pending/approved/discarded）、`reviewed_at`；`status` 可为 pending/analyzed/failed/duplicate）
+- `photos`：每张照片（album_id、path 唯一、filename、file_size、file_mtime、status、attempts、error、caption、type、memory_score、beauty_score、reason、side_caption、width/height/orientation、exif_json、raw_json、exif_datetime、exif_date、exif_make/model/iso/exposure_time/f_number/focal_length、exif_gps_lat/lon/alt、exif_city、model_used、side_model_used、cost_seconds、analyzed_at、edited_at，以及人脸标识 `face_status`（pending/processing/done/failed）、`face_attempts`、`face_error`、`face_count`、`face_recognized_at`，相框展示标记 `frame_displayed`、`frame_displayed_at`，去重字段 `content_hash`、`perceptual_hash`、`sharpness`、`capture_ts`、`duplicate_of`、`burst_group`，人工审核字段 `family_penalty`（20/0）、`review_status`（none/pending/approved/discarded）、`reviewed_at`，选片库字段 `frame_selection_status`（pending/approved/removed）；`status` 可为 pending/analyzed/failed/duplicate）
 - `persons`：人物（name、tags jsonb、note、cover_face_id）
 - `faces`：检测到的人脸（photo_id、person_id、bbox 归一化坐标、det_score、quality、embedding jsonb 512 维、thumb_name、source_width/source_height）；`person_id` 为空表示未分组
 - `person_relations`：人物关系（person_id、related_person_id、relation、note，方向为 A 是 B 的 relation）
@@ -402,6 +405,7 @@ systemctl status inkpick.service
 - `frame_outputs`：每个展示日期的成品（display_date、photo_id、photo_path、selection_json、crop_json、ai_json、bin_path、preview_path、bin_size、webdav_path、status、uploaded_at）；`photo_id` 在照片删除后置空，历史成品仍保留
 - `frame_state`：电子相框调度状态（最近成功日期、最近尝试时间、最近错误与摘要）
 - `photo_review_history`：扣分审核处理历史（action、trigger_photo_id、trigger_filename、affected_count、details JSON、created_at、undone_at），撤销时按 details 恢复分数与待审核状态
+- `frame_selection_history`：选片库处理历史（action=confirm/confirm_above/remove、trigger_photo_id、trigger_filename、affected_count、details JSON、created_at、undone_at），撤销时把所有受影响照片恢复为待确认
 - `photos` 的唯一键是 `(album_id, path)`；删除相册会级联删除该相册的照片记录。
 
 ### 持久化卷
@@ -490,6 +494,10 @@ curl -o photos.csv 'http://localhost:8765/api/photos/export?album_id=1&has_side=
 | POST | `/api/photo-reviews/<id>/action` | `{"action":"discard"|"discard_above"|"approve"}` 处理审核；approve 恢复 20 分 |
 | GET | `/api/photo-reviews/history` | 审核处理历史 |
 | POST | `/api/photo-reviews/history/<id>/undo` | 撤销一条审核处理历史 |
+| GET | `/api/frame-selection?after_id=&limit=` | 选片库待确认列表（回忆分 > 相框阈值，ID 升序、游标分页）与总数 |
+| POST | `/api/frame-selection/<id>/action` | `{"action":"confirm"|"confirm_above"|"remove"}`；确认/移除选片库照片 |
+| GET | `/api/frame-selection/history` | 选片库处理历史 |
+| POST | `/api/frame-selection/history/<id>/undo` | 撤销一条选片库处理历史 |
 | GET | `/api/system` | 运行环境与磁盘 |
 | GET | `/api/logs?lines=300&mode=simple` | 应用日志尾部；`mode=simple` 默认返回整理后的中文事件，`mode=debug` 返回原始日志；`/api/logs/download` 下载原始日志文件 |
 
@@ -600,7 +608,7 @@ Windows 上宿主机的 `docker` 可能由 `~/.local/bin/docker.cmd` 提供，�
 
 > Windows Git Bash 下 `$(pwd)` 得到的是 `/c/...`，本机 Docker 包装器不会转换这种路径；绑定挂载请直接写 `C:/Users/...`。脚本内的 `--albums-host` 仍是宿主机路径。
 
-测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、**完全重复文件不分析/状态关联、连拍分组、相框每组只选最佳代表、启动回填旧日期已展示状态、手动重新选片标记新照片并正确释放旧照片、无家人/亲属标签的人脸照片封顶 55、相册人脸识别优先队列、扣分审核的弃片/以上全弃片/优质片 +20/历史撤销、坚果云数据库备份/版本元数据/恢复、推理线程数设置与上限校验、无任务时释放人脸模型并保持释放**、电子相框 WebDAV 密码掩码与保留、未来 30 天生成、4bpp 字节数与调色板、过期清理、不创建留白文件、AI 可用时段与手动覆盖、人物关系上下文、日志最新在前、全类型任务进度、自动调度、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **254** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
+测试脚本会：添加测试相册、mock 渠道、执行增量/全量分析、验证打分/文案/EXIF/GPS 城市/异地加分、图库筛选与导出、手工编辑、重新分析、删除文件后的记录清理、渠道失败切换、定时增量与每日全量调度、人脸识别/聚合/标签/关系/合并/重新匹配、资源保护暂停与恢复、等待人脸识别后打分、人脸上下文注入、模型下载加速地址/代理设置校验、手动下载失败状态、**完全重复文件不分析/状态关联、连拍分组、相框每组只选最佳代表、启动回填旧日期已展示状态、手动重新选片标记新照片并正确释放旧照片、无家人/亲属标签的人脸照片封顶 55、相册人脸识别优先队列、扣分审核的弃片/以上全弃片/优质片 +20/历史撤销、选片库未确认不进相框候选/确认/以上全部确认/移除/历史撤销、坚果云数据库备份/版本元数据/恢复、推理线程数设置与上限校验、无任务时释放人脸模型并保持释放**、电子相框 WebDAV 密码掩码与保留、未来 30 天生成、4bpp 字节数与调色板、过期清理、不创建留白文件、AI 可用时段与手动覆盖、人物关系上下文、日志最新在前、全类型任务进度、自动调度、日志简洁/调试模式、数据库断连/恢复检测、页面与静态资源、旧版数据库结构自动迁移等（当前共 **264** 项）。测试完成后删除测试卷、测试相册与 mock 容器，回到干净状态（并移除测试用的 `INKPICK_FACE_MOCK=1`）：
 
 ```bash
 docker rm -f inkpick-mock-vlm inkpick-mock-webdav

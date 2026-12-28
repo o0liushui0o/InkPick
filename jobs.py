@@ -103,7 +103,8 @@ def _process_target(job_id: int, target: dict, settings: dict, channels: list[di
                     exif_make = %s, exif_model = %s, exif_iso = %s, exif_exposure_time = %s,
                     exif_f_number = %s, exif_focal_length = %s, exif_gps_lat = %s, exif_gps_lon = %s,
                     exif_gps_alt = %s, exif_city = %s, model_used = %s, side_model_used = %s,
-                    cost_seconds = %s, analyzed_at = now(), edited_at = NULL, updated_at = now()
+                    cost_seconds = %s, analyzed_at = now(), edited_at = NULL,
+                    frame_selection_status = 'pending', updated_at = now()
                 WHERE id = %s
                 """,
                 (

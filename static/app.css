@@ -559,3 +559,9 @@ details summary:hover { color: var(--accent); }
   .review-actions .btn { padding: 8px 4px; font-size: 12px; }
   .review-history-row { align-items: flex-start; }
 }
+
+/* ---------- frame selection library ---------- */
+.review-actions .pick-confirm { background: #27ae60; color: #fff; }
+.review-actions .pick-above { background: #4267c4; color: #fff; }
+.review-actions .pick-remove { background: #f2c94c; color: #1d1704; }
+.review-actions .pick-confirm:hover, .review-actions .pick-above:hover { color: #fff; }

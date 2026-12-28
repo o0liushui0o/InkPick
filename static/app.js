@@ -31,6 +31,15 @@ const state = {
   reviewItems: [],
   reviewTotal: 0,
   reviewAfterId: 0,
+  frameSettings: null,
+  frameStatus: null,
+  pickObserver: null,
+  pickLoading: false,
+  pickDone: false,
+  pickItems: [],
+  pickTotal: 0,
+  pickAfterId: 0,
+  pickThreshold: 70,
 };
 
 const JOB_LABELS = {
@@ -439,6 +448,7 @@ function clearTimers() {
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
   if (state.backupTimer) { clearTimeout(state.backupTimer); state.backupTimer = null; }
   if (state.reviewObserver) { state.reviewObserver.disconnect(); state.reviewObserver = null; }
+  if (state.pickObserver) { state.pickObserver.disconnect(); state.pickObserver = null; }
 }
 
 async function aiWindowDecision() {
@@ -2518,6 +2528,64 @@ function frameDateLabel(day) {
   return `${day} · 周${week[d.getDay()]}`;
 }
 
+function frameSettingsFormHtml(f) {
+  return `<form id="form-frame" class="settings-grid">
+    <label class="check span-3"><input type="checkbox" name="enabled" ${f.enabled ? 'checked' : ''}> 开启每日自动选片（每天 0 点清理过期并补齐未来日期）</label>
+    <label>回忆分阈值（只选大于该值；InkTime 默认 70）<input type="number" name="memory_threshold" min="0" max="100" step="0.1" value="${esc(f.memory_threshold)}"></label>
+    <label>坚果云 WebDAV 地址 <input name="webdav_url" value="${esc(f.webdav_url || '')}" placeholder="https://dav.jianguoyun.com/dav/"></label>
+    <label>数据目录（WebDAV 内路径）<input name="webdav_directory" value="${esc(f.webdav_directory || '')}" placeholder="/InkPick"></label>
+    <label>坚果云账号（登录邮箱）<input name="webdav_username" autocomplete="username" value="${esc(f.webdav_username || '')}" placeholder="you@example.com"></label>
+    <label>应用密码（不是登录密码）<input type="password" name="webdav_password" autocomplete="new-password" value="" placeholder="${f.webdav_password_set ? '已设置，留空不修改' : '坚果云 WebDAV 应用密码'}"></label>
+    <div class="span-3 small muted">坚果云应用密码在坚果云网页“账户信息 → 安全选项 → 第三方应用管理”中生成；WebDAV 地址通常为 <code>https://dav.jianguoyun.com/dav/</code>。密码不会在接口中回显。</div>
+    <details class="span-3">
+      <summary>高级选项（自动选片数量 / 未来天数 / 抖动 / 字体）</summary>
+      <div class="settings-grid" style="margin-top:10px">
+        <label>每轮候选照片数（InkTime 默认 5）<input type="number" name="candidate_count" min="1" max="20" value="${esc(f.candidate_count)}"></label>
+        <label>未来覆盖天数（含今天，默认 30）<input type="number" name="days_ahead" min="1" max="60" value="${esc(f.days_ahead)}"></label>
+        <label class="check"><input type="checkbox" name="ai_crop_check" ${f.ai_crop_check ? 'checked' : ''}> 启用 AI 裁剪复检（默认关闭；关闭时按固定中心 0.49/0.52、1× 取景）</label>
+        <label class="span-2">字体文件路径（留空=内置 Noto Serif CJK）<input name="font_path" value="${esc(f.font_path || '')}" placeholder="留空自动选择"></label>
+      </div>
+      <div class="small muted" style="margin-top:8px">抖动使用实测的 Waveshare 7.3" Spectra 6 v2 调色板：Sierra 误差扩散 + 轻 DBS（50cm / 127ppi / 4 passes），固定曝光 0.05EV、饱和度 0.96、阴影 0.16、高光 0.14、tone 0.08、gamut 0.45、anchor/snap；文字和留白区域保持纯色。</div>
+    </details>
+  </form>`;
+}
+
+async function openFrameSettings() {
+  try {
+    if (!state.frameSettings) {
+      const [sd, st] = await Promise.all([api('/api/settings'), api('/api/inkframe/status')]);
+      state.frameSettings = sd.settings.photo_frame || {};
+      state.frameStatus = st;
+    }
+    const f = state.frameSettings || {};
+    openModal('电子相框设置', frameSettingsFormHtml(f), {
+      size: 'wide',
+      footer: '<button class="btn" data-modal-close>取消</button><button class="btn primary" id="frame-modal-save">保存设置</button>',
+      onMount: (overlay) => {
+        const form = overlay.querySelector('#form-frame');
+        const saveBtn = overlay.querySelector('#frame-modal-save');
+        if (!form || !saveBtn) return;
+        saveBtn.addEventListener('click', async () => {
+          saveBtn.disabled = true;
+          try {
+            await saveSection('photo_frame', collectBySpec(form, SETTING_SPECS.photo_frame));
+            closeModal();
+            await renderFrame();
+          } catch (e) {
+            toast(e.message, 'err');
+            saveBtn.disabled = false;
+          }
+        });
+      },
+    });
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+actions['frame-settings'] = openFrameSettings;
+actions['frame-picks'] = () => { location.hash = '#/frame_picks'; };
+
 async function renderFrame() {
   clearTimers();
   contentEl().innerHTML = '<div class="loading">加载电子相框…</div>';
@@ -2528,6 +2596,8 @@ async function renderFrame() {
     ]);
     state.settings = sd.settings;
     const f = sd.settings.photo_frame || {};
+    state.frameSettings = f;
+    state.frameStatus = st;
     const dates = st.dates || [];
     const running = !!(st.state && st.state.running);
     const cards = dates.map((row) => {
@@ -2579,37 +2649,19 @@ async function renderFrame() {
         <div class="card-head">
           <h3>电子相框 · Waveshare 7.3" 6 色（480×800）</h3>
           <div class="form-row">
+            <button class="btn small" type="button" data-action="frame-settings">电子相框设置</button>
+            <button class="btn small" type="button" data-action="frame-picks">选片库</button>
             <button class="btn small" type="button" id="frame-refresh">刷新</button>
-            <button class="btn small primary" type="button" id="frame-save">保存</button>
           </div>
         </div>
-        <p class="hint" style="margin-top:0">每天 0 点（Asia/Shanghai）清理今天之前的日期文件并补齐未来 ${esc(String(st.days || 30))} 天；每个日期生成一个 <code>YYYY-MM-DD.bin</code>。选片规则沿用 InkTime“历史上的今天”，先选 5 张再随机 1 张；裁剪后由 AI 复查，必要时按 AI 要求重裁一次。成品为 Waveshare E6 4bpp（192,000 字节，黑白黄红蓝绿）。</p>
-        ${st.webdav_configured ? '' : '<div class="alert err">尚未配置坚果云 WebDAV；请先填写地址、账号和应用密码，再开启自动选片。</div>'}
+        <p class="hint" style="margin-top:0">每天 0 点（Asia/Shanghai）清理今天之前的日期文件并补齐未来 ${esc(String(st.days || 30))} 天。只有“选片库”中人工确认的照片才会进入自动选片；AI 裁剪默认关闭。成品为 Waveshare E6 4bpp（192,000 字节，黑白黄红蓝绿）。</p>
+        ${st.webdav_configured ? '' : '<div class="alert err">尚未配置坚果云 WebDAV；请点击“电子相框设置”填写地址、账号和应用密码。</div>'}
         ${st.webdav_configured && st.remote_error ? `<div class="alert err">WebDAV 检查失败：${esc(st.remote_error)}</div>` : ''}
-        <form id="form-frame" class="settings-grid" style="margin-top:14px">
-          <label class="check span-3"><input type="checkbox" name="enabled" ${f.enabled ? 'checked' : ''}> 开启每日自动选片（每天 0 点清理过期并补齐未来日期）</label>
-          <label>回忆分阈值（只选大于该值；InkTime 默认 70）<input type="number" name="memory_threshold" min="0" max="100" step="0.1" value="${esc(f.memory_threshold)}"></label>
-          <label>坚果云 WebDAV 地址 <input name="webdav_url" value="${esc(f.webdav_url || '')}" placeholder="https://dav.jianguoyun.com/dav/"></label>
-          <label>数据目录（WebDAV 内路径）<input name="webdav_directory" value="${esc(f.webdav_directory || '')}" placeholder="/InkPick"></label>
-          <label>坚果云账号（登录邮箱）<input name="webdav_username" autocomplete="username" value="${esc(f.webdav_username || '')}" placeholder="you@example.com"></label>
-          <label>应用密码（不是登录密码）<input type="password" name="webdav_password" autocomplete="new-password" value="" placeholder="${f.webdav_password_set ? '已设置，留空不修改' : '坚果云 WebDAV 应用密码'}"></label>
-          <div class="span-3 small muted">坚果云应用密码在坚果云网页“账户信息 → 安全选项 → 第三方应用管理”中生成；WebDAV 地址通常为 <code>https://dav.jianguoyun.com/dav/</code>。密码不会在接口中回显。</div>
-          <details class="span-3">
-            <summary>高级选项（自动选片数量 / 未来天数 / 抖动 / 字体）</summary>
-            <div class="settings-grid" style="margin-top:10px">
-              <label>每轮候选照片数（InkTime 默认 5）<input type="number" name="candidate_count" min="1" max="20" value="${esc(f.candidate_count)}"></label>
-              <label>未来覆盖天数（含今天，默认 30）<input type="number" name="days_ahead" min="1" max="60" value="${esc(f.days_ahead)}"></label>
-              <label class="check"><input type="checkbox" name="ai_crop_check" ${f.ai_crop_check ? 'checked' : ''}> 启用 AI 裁剪复检（默认关闭；关闭时按固定中心 0.49/0.52、1× 取景）</label>
-              <label class="span-2">字体文件路径（留空=内置 Noto Serif CJK）<input name="font_path" value="${esc(f.font_path || '')}" placeholder="留空自动选择"></label>
-            </div>
-            <div class="small muted" style="margin-top:8px">抖动使用实测的 Waveshare 7.3" Spectra 6 v2 调色板：Sierra 误差扩散 + 轻 DBS（50cm / 127ppi / 4 passes），固定曝光 0.05EV、饱和度 0.96、阴影 0.16、高光 0.14、tone 0.08、gamut 0.45、anchor/snap；文字和留白区域保持纯色。</div>
-          </details>
-        </form>
         <div class="frame-toolbar">
           <button class="btn small primary" type="button" id="frame-run">立即补齐未来 ${esc(String(st.days || 30))} 天</button>
           <span class="small muted" id="frame-state-line">${esc(stateText)}</span>
         </div>
-        <div class="small muted" style="margin-top:6px">“重新选片”会先保存上方设置，再重新随机选片并替换坚果云对应日期文件；如果失败，云端旧文件保留。</div>
+        <div class="small muted" style="margin-top:6px">“重新选片”使用已保存的设置；如果失败，云端旧文件保留。选片库中的待确认照片不会参与选片。</div>
       </div>
       <div class="card">
         <div class="card-head">
@@ -2618,15 +2670,10 @@ async function renderFrame() {
         </div>
         ${cards ? `<div class="frame-grid">${cards}</div>` : '<div class="empty-state">还没有未来日期，请检查设置。</div>'}
       </div>`;
-    const form = document.getElementById('form-frame');
-    const saveForm = async () => {
-      await saveSection('photo_frame', collectBySpec(form, SETTING_SPECS.photo_frame));
-    };
-    const saveAndRun = async (path, body, message) => {
+    const runFrameAction = async (path, body, message) => {
       try {
         const decision = await aiWindowDecision();
         if (!decision.proceed) return;
-        await saveForm();
         await api(path, { method: 'POST', body: { ...(body || {}), allow_outside_window: decision.allow } });
         toast(message);
         await renderFrame();
@@ -2635,17 +2682,14 @@ async function renderFrame() {
         toast(e.message, 'err');
       }
     };
-    document.getElementById('frame-save').addEventListener('click', async () => {
-      try { await saveForm(); await renderFrame(); } catch (e) { toast(e.message, 'err'); }
-    });
     document.getElementById('frame-refresh').addEventListener('click', () => renderFrame());
     document.getElementById('frame-run').addEventListener('click', () => {
-      saveAndRun('/api/inkframe/run', {}, '已开始检查并补齐未来日期');
+      runFrameAction('/api/inkframe/run', {}, '已开始检查并补齐未来日期');
     });
     $$('[data-action="frame-reselect"]').forEach((btn) => {
       btn.addEventListener('click', () => {
         btn.disabled = true;
-        saveAndRun('/api/inkframe/reselect', { date: btn.dataset.date }, `已开始重新选片 ${btn.dataset.date}`);
+        runFrameAction('/api/inkframe/reselect', { date: btn.dataset.date }, `已开始重新选片 ${btn.dataset.date}`);
       });
     });
     if (running) ensureFramePolling();
@@ -2898,6 +2942,185 @@ actions['review-undo'] = async (el) => {
 };
 
 /* =========================================================================
+ * 电子相框选片库
+ * ========================================================================= */
+
+const PICK_ACTION_LABELS = {
+  confirm: '确认',
+  confirm_above: '以上全部确认',
+  remove: '移除选片库',
+};
+
+function pickCardHtml(item) {
+  const id = Number(item.id);
+  return `<div class="review-card" data-pick-card="${id}">
+    <img loading="lazy" src="/api/photos/${id}/thumbnail?w=720" alt="选片库照片" data-action="photo-open" data-id="${id}">
+    <div class="review-actions">
+      <button class="btn small pick-confirm" type="button" data-action="pick-action" data-id="${id}" data-pick-action="confirm">确认</button>
+      <button class="btn small pick-above" type="button" data-action="pick-action" data-id="${id}" data-pick-action="confirm_above">以上全部确认</button>
+      <button class="btn small pick-remove" type="button" data-action="pick-action" data-id="${id}" data-pick-action="remove">移除选片库</button>
+    </div>
+  </div>`;
+}
+
+function updatePickCount() {
+  const total = document.getElementById('pick-total');
+  if (total) total.textContent = String(state.pickTotal || 0);
+  const threshold = document.getElementById('pick-threshold');
+  if (threshold) threshold.textContent = String(state.pickThreshold);
+  const empty = document.getElementById('pick-empty');
+  if (empty) empty.style.display = state.pickItems.length ? 'none' : '';
+}
+
+function updatePickEmptyText() {
+  const empty = document.getElementById('pick-empty');
+  if (!empty) return;
+  empty.textContent = state.pickTotal ? '继续向下滚动加载…' : '选片库里没有待确认照片。';
+  empty.style.display = state.pickItems.length ? 'none' : '';
+}
+
+async function loadPickPage(reset = false) {
+  if (state.pickLoading || (!reset && state.pickDone)) return;
+  state.pickLoading = true;
+  let shouldMore = false;
+  try {
+    const d = await api(`/api/frame-selection?limit=10&after_id=${reset ? 0 : state.pickAfterId}`);
+    const items = d.items || [];
+    if (reset) {
+      state.pickItems = [];
+      state.pickAfterId = 0;
+      state.pickDone = false;
+      const list = document.getElementById('pick-list');
+      if (list) list.innerHTML = '';
+    }
+    state.pickTotal = Number(d.total || 0);
+    state.pickThreshold = Number(d.threshold || 70);
+    const list = document.getElementById('pick-list');
+    if (items.length && list) {
+      for (const item of items) state.pickItems.push(item);
+      list.insertAdjacentHTML('beforeend', items.map(pickCardHtml).join(''));
+      state.pickAfterId = Number(d.next_after_id || items[items.length - 1].id);
+    }
+    state.pickDone = !d.has_more || items.length < 10 || state.pickItems.length >= state.pickTotal;
+    shouldMore = state.pickTotal - state.pickItems.length <= 10 && !state.pickDone;
+    updatePickCount();
+    updatePickEmptyText();
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    state.pickLoading = false;
+  }
+  if (shouldMore) await loadPickPage(false);
+}
+
+async function renderFrameSelection() {
+  clearTimers();
+  contentEl().innerHTML = '<div class="loading">加载选片库…</div>';
+  state.pickItems = [];
+  state.pickAfterId = 0;
+  state.pickTotal = 0;
+  state.pickDone = false;
+  state.pickLoading = false;
+  contentEl().innerHTML = `
+    <div class="review-top">
+      <div>
+        <h3>一共有 <span id="pick-total">0</span> 张待确认</h3>
+        <div class="small muted">回忆分高于 <span id="pick-threshold">70</span> 分 · 未确认的照片不会参与电子相框选片</div>
+      </div>
+      <div class="form-row">
+        <a class="btn small" href="#/frame">返回电子相框</a>
+        <button class="btn small" type="button" data-action="pick-history">处理历史</button>
+      </div>
+    </div>
+    <div id="pick-list" class="review-feed"></div>
+    <div id="pick-empty" class="empty">加载中…</div>
+    <div id="pick-sentinel" style="height:1px"></div>`;
+  await loadPickPage(true);
+  const sentinel = document.getElementById('pick-sentinel');
+  if (sentinel && 'IntersectionObserver' in window) {
+    state.pickObserver = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadPickPage(false);
+    }, { rootMargin: '2500px 0px' });
+    state.pickObserver.observe(sentinel);
+  }
+}
+
+function pickHistoryLabel(action) {
+  return PICK_ACTION_LABELS[action] || action;
+}
+
+async function openPickHistory() {
+  openModal('选片库处理历史', '<div class="loading">读取处理历史…</div>', {
+    size: 'wide',
+    onMount: async (overlay) => {
+      const body = overlay.querySelector('.modal-body');
+      try {
+        const d = await api('/api/frame-selection/history');
+        const rows = d.items || [];
+        body.innerHTML = rows.length ? `<div class="review-history-list">${rows.map((row) => {
+          const undone = !!row.undone_at;
+          const trigger = row.trigger_filename ? ` · ${esc(row.trigger_filename)}` : '';
+          return `<div class="review-history-row">
+            <div>
+              <strong>${esc(pickHistoryLabel(row.action))}</strong>
+              <span class="muted small">${esc(fmtDate(row.created_at))}${trigger} · ${Number(row.affected_count || 0)} 张</span>
+            </div>
+            <div>${undone ? '<span class="badge">已撤销</span>' : `<button class="btn small" type="button" data-action="pick-undo" data-id="${Number(row.id)}">撤销</button>`}</div>
+          </div>`;
+        }).join('')}</div>` : '<div class="empty">还没有处理记录。</div>';
+      } catch (e) {
+        body.innerHTML = `<div class="alert err">${esc(e.message)}</div>`;
+      }
+    },
+  });
+}
+
+actions['pick-action'] = async (el) => {
+  const id = Number(el.dataset.id);
+  const action = el.dataset.pickAction;
+  if (!id || !action) return;
+  el.disabled = true;
+  try {
+    const d = await api(`/api/frame-selection/${id}/action`, { method: 'POST', body: { action } });
+    const affected = new Set((d.ids || [id]).map(Number));
+    state.pickItems = state.pickItems.filter((it) => !affected.has(Number(it.id)));
+    for (const rid of affected) {
+      const card = document.querySelector(`[data-pick-card="${rid}"]`);
+      if (card) card.remove();
+    }
+    state.pickTotal = Number(d.selection_total || 0);
+    updatePickCount();
+    updatePickEmptyText();
+    if (state.pickTotal > 0 && state.pickItems.length === 0) {
+      await loadPickPage(false);
+    } else if (state.pickTotal - state.pickItems.length <= 10 && !state.pickDone) {
+      await loadPickPage(false);
+    }
+  } catch (e) {
+    toast(e.message, 'err');
+    el.disabled = false;
+  }
+};
+
+actions['pick-history'] = () => openPickHistory();
+
+actions['pick-undo'] = async (el) => {
+  const id = Number(el.dataset.id);
+  if (!id) return;
+  el.disabled = true;
+  try {
+    await api(`/api/frame-selection/history/${id}/undo`, { method: 'POST' });
+    toast('已撤销该次选片库处理');
+    closeModal();
+    await renderFrameSelection();
+    openPickHistory();
+  } catch (e) {
+    toast(e.message, 'err');
+    el.disabled = false;
+  }
+};
+
+/* =========================================================================
  * 路由
  * ========================================================================= */
 
@@ -2908,6 +3131,7 @@ const routes = {
   prompts: { title: '打分与文案', sub: '打分标准、一句话标准与各项参数', render: renderPrompts },
   tasks: { title: '任务与调度', sub: '全量 / 增量分析、队列与定时任务', render: renderTasks },
   frame: { title: '电子相框', sub: '7.3 寸六色墨水屏选片、预览与坚果云同步', render: renderFrame },
+  frame_picks: { title: '选片库', sub: '人工确认可进入电子相框的高分照片', render: renderFrameSelection },
   gallery: { title: '照片图库', sub: '查看已打分与已写文案的照片', render: renderGallery },
   faces: { title: '人脸管理', sub: '本地人脸识别、人物聚合、标签与关系', render: renderFaces },
   review: { title: '扣分审核', sub: '因非家人/非亲属标签被扣 20 分的高分照片人工复核', render: renderReview },

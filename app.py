@@ -997,8 +997,8 @@ def api_photo_review_action(pid: int):
         if action == "approve":
             cur.execute(
                 "UPDATE photos SET memory_score=LEAST(100.0, COALESCE(memory_score,0)+20.0), "
-                "review_status='approved', reviewed_at=now(), updated_at=now() "
-                "WHERE id = ANY(%s) AND review_status='pending'",
+                "review_status='approved', reviewed_at=now(), frame_selection_status='pending', "
+                "updated_at=now() WHERE id = ANY(%s) AND review_status='pending'",
                 (ids,),
             )
         else:
@@ -1057,7 +1057,7 @@ def api_photo_review_undo(hid: int):
             before_score = item.get("memory_score_before")
             cur.execute(
                 "UPDATE photos SET memory_score=%s, review_status='pending', reviewed_at=NULL, "
-                "updated_at=now() WHERE id=%s",
+                "frame_selection_status='pending', updated_at=now() WHERE id=%s",
                 (before_score, photo_id),
             )
             restored += int(cur.rowcount or 0)
@@ -1241,6 +1241,145 @@ def _frame_date(value: str):
         return datetime.strptime(str(value), "%Y-%m-%d").date()
     except Exception:
         return None
+
+
+def _frame_selection_threshold() -> float:
+    return float((db.get_settings().get("photo_frame") or {}).get("memory_threshold") or 70.0)
+
+
+@app.get("/api/frame-selection")
+def api_frame_selection():
+    try:
+        after_id = int(request.args.get("after_id") or 0)
+    except Exception:
+        after_id = 0
+    try:
+        limit = max(1, min(50, int(request.args.get("limit") or 10)))
+    except Exception:
+        limit = 10
+    threshold = _frame_selection_threshold()
+    items, total = db.list_frame_selection_candidates(threshold, after_id, limit)
+    next_after_id = int(items[-1]["id"]) if items else after_id
+    return jsonify(
+        items=items,
+        total=total,
+        threshold=threshold,
+        next_after_id=next_after_id,
+        has_more=bool(items and len(items) == limit and len(items) < total),
+    )
+
+
+@app.post("/api/frame-selection/<int:pid>/action")
+def api_frame_selection_action(pid: int):
+    body = _body()
+    action = str(body.get("action") or "").strip()
+    if action not in ("confirm", "confirm_above", "remove"):
+        return _bad("不支持的选片库动作")
+    threshold = _frame_selection_threshold()
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, filename, memory_score, frame_selection_status FROM photos WHERE id=%s FOR UPDATE",
+            (pid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return _bad("照片不存在", 404)
+        if row["frame_selection_status"] != "pending" or float(row["memory_score"] or 0) <= threshold:
+            return _bad("该照片不在选片库中", 409)
+        if action == "confirm_above":
+            cur.execute(
+                "SELECT id, filename, memory_score, frame_selection_status FROM photos "
+                "WHERE status='analyzed' AND duplicate_of IS NULL AND exif_date IS NOT NULL "
+                "AND exif_date <> '' AND frame_selection_status='pending' AND memory_score > %s "
+                "AND lower(path) NOT LIKE '%%screenshot%%' AND lower(filename) NOT LIKE '%%screenshot%%' "
+                "AND id <= %s ORDER BY id ASC FOR UPDATE",
+                (threshold, pid),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+        else:
+            rows = [dict(row)]
+        details = []
+        after_status = "removed" if action == "remove" else "approved"
+        for item in rows:
+            details.append({
+                "id": int(item["id"]),
+                "filename": item.get("filename"),
+                "frame_selection_status_before": "pending",
+                "frame_selection_status_after": after_status,
+                "memory_score": item.get("memory_score"),
+            })
+        ids = [int(item["id"]) for item in rows]
+        cur.execute(
+            "UPDATE photos SET frame_selection_status=%s, updated_at=now() "
+            "WHERE id = ANY(%s) AND frame_selection_status='pending'",
+            (after_status, ids),
+        )
+        cur.execute(
+            "INSERT INTO frame_selection_history(action, trigger_photo_id, trigger_filename, "
+            "affected_count, details) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (action, pid, row.get("filename"), len(ids), Json(details)),
+        )
+        history_id = int(cur.fetchone()["id"])
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM photos WHERE status='analyzed' AND memory_score IS NOT NULL "
+            "AND memory_score > %s AND duplicate_of IS NULL AND exif_date IS NOT NULL AND exif_date <> '' "
+            "AND frame_selection_status='pending' "
+            "AND lower(path) NOT LIKE '%%screenshot%%' AND lower(filename) NOT LIKE '%%screenshot%%'",
+            (threshold,),
+        )
+        total = int(cur.fetchone()["n"] or 0)
+    return jsonify(ok=True, action=action, affected_count=len(ids), selection_total=total,
+                   history_id=history_id, ids=ids)
+
+
+@app.get("/api/frame-selection/history")
+def api_frame_selection_history():
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, action, trigger_photo_id, trigger_filename, affected_count, created_at, undone_at "
+            "FROM frame_selection_history ORDER BY id DESC LIMIT 200"
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+    return jsonify(items=rows)
+
+
+@app.post("/api/frame-selection/history/<int:hid>/undo")
+def api_frame_selection_undo(hid: int):
+    with db.conn() as c:
+        cur = c.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            "SELECT id, details, undone_at FROM frame_selection_history WHERE id=%s FOR UPDATE",
+            (hid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return _bad("处理记录不存在", 404)
+        if row.get("undone_at"):
+            return _bad("这条处理记录已经撤销过", 409)
+        restored = 0
+        for item in row.get("details") or []:
+            try:
+                photo_id = int(item.get("id"))
+            except Exception:
+                continue
+            cur.execute(
+                "UPDATE photos SET frame_selection_status='pending', updated_at=now() WHERE id=%s",
+                (photo_id,),
+            )
+            restored += int(cur.rowcount or 0)
+        cur.execute("UPDATE frame_selection_history SET undone_at=now() WHERE id=%s", (hid,))
+        threshold = _frame_selection_threshold()
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM photos WHERE status='analyzed' AND memory_score IS NOT NULL "
+            "AND memory_score > %s AND duplicate_of IS NULL AND exif_date IS NOT NULL AND exif_date <> '' "
+            "AND frame_selection_status='pending' "
+            "AND lower(path) NOT LIKE '%%screenshot%%' AND lower(filename) NOT LIKE '%%screenshot%%'",
+            (threshold,),
+        )
+        total = int(cur.fetchone()["n"] or 0)
+    return jsonify(ok=True, restored=restored, selection_total=total)
 
 
 @app.get("/api/inkframe/status")
@@ -1831,6 +1970,8 @@ def api_photos_update(pid: int):
                     fields[key] = round(num, 2)
         if not fields:
             return jsonify(photo=row)
+        if "memory_score" in fields:
+            fields["frame_selection_status"] = "pending"
         sets = ", ".join(f"{k} = %s" for k in fields)
         vals = list(fields.values()) + [pid]
         with db.conn() as c:

@@ -685,6 +685,39 @@ def main() -> None:
         shell=True, capture_output=True, text=True,
     )
     ok(cp.returncode == 0, f"prepare frame selection fixture: {cp.stderr[:200]}")
+    code, sel = api("/api/frame-selection?limit=50")
+    ok(
+        code == 200 and sel.get("total") == 3
+        and all(it.get("frame_selection_status") == "pending" for it in (sel.get("items") or [])),
+        "high-score photos initially wait in selection library",
+    )
+    cp = subprocess.run(
+        f'{docker_cmd} exec {APP_CONTAINER} python -c "import db; print(len(db.list_frame_candidates()))"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0 and cp.stdout.strip() == "0", "unconfirmed photos are not frame candidates")
+    first_sel = (sel.get("items") or [])[0]
+    last_sel = (sel.get("items") or [])[-1]
+    code, d = api(f"/api/frame-selection/{first_sel['id']}/action", "POST", {"action": "confirm"})
+    ok(code == 200 and d.get("selection_total") == 2, "selection library confirm action works")
+    _, sel_hist = api("/api/frame-selection/history")
+    ok(sel_hist.get("items") and sel_hist["items"][0]["action"] == "confirm", "selection history records confirm")
+    code, d = api(f"/api/frame-selection/history/{sel_hist['items'][0]['id']}/undo", "POST", {})
+    ok(code == 200 and d.get("selection_total") == 3, "selection history undo restores pending")
+    code, d = api(f"/api/frame-selection/{first_sel['id']}/action", "POST", {"action": "remove"})
+    ok(code == 200 and d.get("selection_total") == 2, "selection library remove action works")
+    _, sel_hist = api("/api/frame-selection/history")
+    ok(sel_hist.get("items") and sel_hist["items"][0]["action"] == "remove", "selection history records remove")
+    code, d = api(f"/api/frame-selection/history/{sel_hist['items'][0]['id']}/undo", "POST", {})
+    ok(code == 200 and d.get("selection_total") == 3, "selection remove undo restores pending")
+    code, d = api(f"/api/frame-selection/{last_sel['id']}/action", "POST", {"action": "confirm_above"})
+    ok(code == 200 and d.get("selection_total") == 0 and d.get("affected_count") == 3,
+       "selection confirm-above approves all pending")
+    cp = subprocess.run(
+        f'{docker_cmd} exec {APP_CONTAINER} python -c "import db; print(len(db.list_frame_candidates()))"',
+        shell=True, capture_output=True, text=True,
+    )
+    ok(cp.returncode == 0 and cp.stdout.strip() == "3", "confirmed photos become frame candidates")
     code, d = api("/api/settings")
     pf0 = (d.get("settings") or {}).get("photo_frame") or {}
     ok(
@@ -1026,7 +1059,7 @@ def main() -> None:
     )
     ok(
         bool((bd.get("local") or {}).get("pg_version"))
-        and (bd.get("local") or {}).get("app_version") == "1.9.0",
+        and (bd.get("local") or {}).get("app_version") == "1.10.0",
         "local database/app version exposed",
     )
     code, d = api("/api/database/backups/restore", "POST", {
