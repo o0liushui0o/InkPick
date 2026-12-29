@@ -2955,6 +2955,7 @@ function pickCardHtml(item) {
   const id = Number(item.id);
   return `<div class="review-card" data-pick-card="${id}">
     <img loading="lazy" src="/api/photos/${id}/thumbnail?w=720" alt="选片库照片" data-action="photo-open" data-id="${id}">
+    <div class="pick-caption">${esc(item.side_caption || '暂无一句话文案')}</div>
     <div class="review-actions">
       <button class="btn small pick-confirm" type="button" data-action="pick-action" data-id="${id}" data-pick-action="confirm">确认</button>
       <button class="btn small pick-above" type="button" data-action="pick-action" data-id="${id}" data-pick-action="confirm_above">以上全部确认</button>

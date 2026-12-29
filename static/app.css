@@ -565,3 +565,13 @@ details summary:hover { color: var(--accent); }
 .review-actions .pick-above { background: #4267c4; color: #fff; }
 .review-actions .pick-remove { background: #f2c94c; color: #1d1704; }
 .review-actions .pick-confirm:hover, .review-actions .pick-above:hover { color: #fff; }
+
+/* selection card one-line caption */
+.pick-caption {
+  margin: 10px 6px 4px;
+  font-size: 14px;
+  line-height: 1.6;
+  text-align: center;
+  color: #4b5563;
+  overflow-wrap: anywhere;
+}

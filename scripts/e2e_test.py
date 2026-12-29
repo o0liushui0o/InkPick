@@ -1059,7 +1059,7 @@ def main() -> None:
     )
     ok(
         bool((bd.get("local") or {}).get("pg_version"))
-        and (bd.get("local") or {}).get("app_version") == "1.10.0",
+        and (bd.get("local") or {}).get("app_version") == "1.10.1",
         "local database/app version exposed",
     )
     code, d = api("/api/database/backups/restore", "POST", {

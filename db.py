@@ -531,7 +531,7 @@ def list_frame_selection_candidates(threshold: float, after_id: int = 0, limit: 
         total = int(cur.fetchone()["n"] or 0)
         cur.execute(
             "SELECT id, filename, album_id, width, height, memory_score, frame_selection_status, "
-            "exif_date, beauty_score, frame_displayed "
+            "exif_date, beauty_score, frame_displayed, side_caption "
             "FROM photos WHERE status='analyzed' AND memory_score IS NOT NULL AND memory_score > %s "
             "AND duplicate_of IS NULL AND exif_date IS NOT NULL AND exif_date <> '' "
             "AND frame_selection_status='pending' "
