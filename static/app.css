@@ -566,12 +566,17 @@ details summary:hover { color: var(--accent); }
 .review-actions .pick-remove { background: #f2c94c; color: #1d1704; }
 .review-actions .pick-confirm:hover, .review-actions .pick-above:hover { color: #fff; }
 
-/* selection card one-line caption */
+/* selection card caption: high-contrast, readable, allows two lines */
 .pick-caption {
-  margin: 10px 6px 4px;
-  font-size: 14px;
-  line-height: 1.6;
+  margin: 10px 4px 6px;
+  padding: 10px 12px;
+  background: #000;
+  color: #fff;
+  font-size: 17px;
+  line-height: 1.5;
+  font-weight: 600;
   text-align: center;
-  color: #4b5563;
+  border-radius: 8px;
   overflow-wrap: anywhere;
+  white-space: normal;
 }

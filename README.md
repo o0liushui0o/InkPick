@@ -8,7 +8,7 @@
 - 数据库：PostgreSQL 16（容器 `inkpick-db`），由 `docker-compose.yml` 一并部署
 - 许可证：MIT（见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）
 
-> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重；1.7.1 起自动/手动选中的照片都会立即标记已展示，并在启动时回填旧日期状态；1.7.2 起相册扫描分批提交、可取消并优化大图解码；1.8.0 起人脸自动聚合、小脸组折叠、相册人脸识别按钮与分析任务队列序号；1.8.1 起人脸推理线程可调（默认2）、无任务时自动释放人脸模型；1.9.0 起电子相框改用 Spectra 6 v2（Sierra + 轻 DBS）、新增扣分照片人工审核和坚果云数据库备份/恢复；1.10.0 起电子相框设置收进弹窗、未来 N 天成品默认展示，并新增选片库人工确认门槛；1.10.1 起选片库卡片在按钮上方显示一句话文案。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
+> 1.5.0 起包含与 InkTime 同规则的选片、AI 裁剪复检、6 色抖动与 `.bin` 输出；1.6.0 起增加模型可用时段、全类型任务队列、已展示照片去重、人物关系上下文与最新日志置顶；1.7.0 起增加完全重复文件与连拍相似照片去重；1.7.1 起自动/手动选中的照片都会立即标记已展示，并在启动时回填旧日期状态；1.7.2 起相册扫描分批提交、可取消并优化大图解码；1.8.0 起人脸自动聚合、小脸组折叠、相册人脸识别按钮与分析任务队列序号；1.8.1 起人脸推理线程可调（默认2）、无任务时自动释放人脸模型；1.9.0 起电子相框改用 Spectra 6 v2（Sierra + 轻 DBS）、新增扣分照片人工审核和坚果云数据库备份/恢复；1.10.0 起电子相框设置收进弹窗、未来 N 天成品默认展示，并新增选片库人工确认门槛；1.10.1 起选片库卡片在按钮上方显示一句话文案；1.10.2 起文案改为黑色背景、纯白大字并允许两行。ESP32 固件、PCB 硬件设计和原项目的 8765 WebUI 仍不包含在本项目中。
 
 ---
 
@@ -116,7 +116,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ```bash
 curl http://localhost:8765/healthz
-# {"app":"InkPick","db":"connected","status":"ok","version":"1.10.1"}
+# {"app":"InkPick","db":"connected","status":"ok","version":"1.10.2"}
 ```
 
 停止 / 删除（**`-v` 会删除数据库与缩略图数据**）：
@@ -156,7 +156,7 @@ docker compose down -v
 镜像标签：
 
 - `latest`：每次推送到 `main` 自动更新；
-- 版本标签：`1.10.1`、`1.10` 等（推送 `v1.10.1` 标签时生成）。
+- 版本标签：`1.10.2`、`1.10` 等（推送 `v1.10.2` 标签时生成）。
 
 `docker-compose.yml` 已设置 `pull_policy: always`，因此（使用本仓库最新 compose 文件时）执行 `docker compose up -d` 会先检查并拉取最新的 `latest` 镜像；如果手里的 compose 是旧版本（没有 `pull_policy`），请用下面的命令或同步更新 compose：
 
@@ -170,7 +170,7 @@ docker compose up -d --pull always
 固定某个版本（不随 latest 变化）：
 
 ```bash
-INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.10.1 docker compose up -d
+INKPICK_IMAGE=ghcr.io/o0liushui0o/inkpick:1.10.2 docker compose up -d
 ```
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。注意：更新镜像不会更新 `docker-compose.yml` 本身；如果新版本增加了 compose 配置项，请同步更新 compose 文件。
